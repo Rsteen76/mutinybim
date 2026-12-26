@@ -38,6 +38,39 @@ function inTriangle2(p: Vec2, a: Vec2, b: Vec2, c: Vec2): boolean {
   return cross2(a, b, p) >= -1e-9 && cross2(b, c, p) >= -1e-9 && cross2(c, a, p) >= -1e-9;
 }
 
+/** Within this of a line (mm), a point is on it. Rounding puts corners that line up a hair to one side or the other. */
+const ON_LINE_MM = 1e-6;
+
+/** `inTriangle2`, counting a point within `ON_LINE_MM` of a side as inside. */
+function nearTriangle2(p: Vec2, a: Vec2, b: Vec2, c: Vec2): boolean {
+  const within = (u: Vec2, v: Vec2) => cross2(u, v, p) >= -ON_LINE_MM * Math.hypot(v.x - u.x, v.y - u.y);
+  return within(a, b) && within(b, c) && within(c, a);
+}
+
+/** Whether a straight bridge between two points is clear of a ring: no edge crosses it and no corner but its own ends lies on it. */
+function bridgeClears(ring: readonly Vec2[], from: Vec2, to: Vec2): boolean {
+  const length = Math.hypot(to.x - from.x, to.y - from.y);
+  const ux = (to.x - from.x) / length;
+  const uy = (to.y - from.y) / length;
+  const off = (p: Vec2) => ux * (p.y - from.y) - uy * (p.x - from.x);
+  const along = (p: Vec2) => ux * (p.x - from.x) + uy * (p.y - from.y);
+  let a = ring[ring.length - 1] as Vec2;
+  let offA = off(a);
+  for (const b of ring) {
+    const offB = off(b);
+    if (Math.abs(offB) <= ON_LINE_MM) {
+      const s = along(b);
+      if (s > ON_LINE_MM && s < length - ON_LINE_MM) return false;
+    } else if (Math.abs(offA) > ON_LINE_MM && offA > 0 !== offB > 0) {
+      const s = along(a) + ((along(b) - along(a)) * offA) / (offA - offB);
+      if (s > 0 && s < length) return false;
+    }
+    a = b;
+    offA = offB;
+  }
+  return true;
+}
+
 /** Whether `p` lies inside the corner at `i` of a counter-clockwise ring: between its two edges, on the ring's inner side. */
 function facesFrom(ring: readonly Vec2[], i: number, p: Vec2): boolean {
   const before = ring[(i + ring.length - 1) % ring.length] as Vec2;
@@ -74,7 +107,10 @@ export function mergeHolesIntoRing(outerRaw: readonly Vec2[], holesRaw: readonly
     })
     .sort((a, b) => b.maxX - a.maxX);
 
-  for (const { h, maxIdx } of ranked) {
+  const waiting = [...ranked];
+  let putBack = 0;
+  for (let hole = waiting.shift(); hole; hole = waiting.shift()) {
+    const { h, maxIdx } = hole;
     const m = h[maxIdx] as Vec2;
     // Shoot ray +X from m to find closest intersection with outer ring edges.
     let bestT = Infinity;
@@ -118,12 +154,24 @@ export function mergeHolesIntoRing(outerRaw: readonly Vec2[], holesRaw: readonly
         bridgeIdx = i;
       }
     }
-    // An earlier bridge leaves its corner in the ring twice. The two copies look out on different sides of that bridge, and only one of them faces this hole.
+    // An earlier bridge leaves its corner in the ring twice, once for each side of it, and only one copy faces this hole.
+    // The bridge must also be clear of every other corner, those of the holes still to come included.
+    const others = [h, ...waiting.map((w) => w.h)];
+    const clear = (i: number) => facesFrom(outer, i, m) && bridgeClears(outer, outer[i] as Vec2, m) && others.every((r) => bridgeClears(r, outer[i] as Vec2, m));
     const at = outer[bridgeIdx] as Vec2;
-    if (!facesFrom(outer, bridgeIdx, m)) {
-      const facing = outer.findIndex((q, i) => q.x === at.x && q.y === at.y && facesFrom(outer, i, m));
-      if (facing >= 0) bridgeIdx = facing;
+    let start = clear(bridgeIdx) ? bridgeIdx : outer.findIndex((q, i) => q.x === at.x && q.y === at.y && clear(i));
+    if (start < 0) {
+      const far = outer.map((q) => Math.hypot(q.x - m.x, q.y - m.y));
+      start = [...far.keys()].sort((a, b) => (far[a] as number) - (far[b] as number)).find(clear) ?? -1;
     }
+    if (start < 0 && putBack < waiting.length) {
+      // Only a hole still to come can be in the way of every corner, so let the others go first.
+      waiting.push(hole);
+      putBack++;
+      continue;
+    }
+    putBack = 0;
+    if (start >= 0) bridgeIdx = start;
     // Splice hole loop at bridgeIdx: outer[0..bridgeIdx], h[maxIdx..], h[..maxIdx], outer[bridgeIdx..]
     const rotatedHole: Vec2[] = [];
     for (let k = 0; k < h.length; k++) rotatedHole.push(h[(maxIdx + k) % h.length] as Vec2);
@@ -140,6 +188,25 @@ export function mergeHolesIntoRing(outerRaw: readonly Vec2[], holesRaw: readonly
 
 /** Triangles of a ring (one from `mergeHolesIntoRing` included) as index triples into it, counter-clockwise; ear clipping, falling back to a fan. */
 export function triangulatePolygon2(points: readonly Vec2[]): number[] {
+  const exact = clipEars(points, inTriangle2);
+  if (coversRing(points, exact)) return exact;
+  // An ear cut a hair past a corner in line with it leaves a ring that crosses itself. Try again with that corner in the way.
+  const near = clipEars(points, nearTriangle2);
+  return coversRing(points, near) ? near : exact;
+}
+
+/** Whether the triangles add up to the ring's own area, to a millionth. */
+function coversRing(points: readonly Vec2[], triangles: readonly number[]): boolean {
+  let area = 0;
+  for (let t = 0; t + 2 < triangles.length; t += 3) {
+    area += Math.abs(cross2(points[triangles[t] as number] as Vec2, points[triangles[t + 1] as number] as Vec2, points[triangles[t + 2] as number] as Vec2)) / 2;
+  }
+  const ring = Math.abs(signedArea2(points));
+  return Math.abs(area - ring) <= 1e-6 * ring;
+}
+
+/** One pass of ear clipping. `inEar` says whether another corner is in an ear's way. */
+function clipEars(points: readonly Vec2[], inEar: typeof inTriangle2): number[] {
   const n = points.length;
   if (n < 3) return [];
   const ccw = signedArea2(points) >= 0;
@@ -161,7 +228,7 @@ export function triangulatePolygon2(points: readonly Vec2[]): number[] {
         if (j === ia || j === i || j === ic) continue;
         const q = at(j);
         if ((Math.abs(q.x - a.x) < 1e-9 && Math.abs(q.y - a.y) < 1e-9) || (Math.abs(q.x - b.x) < 1e-9 && Math.abs(q.y - b.y) < 1e-9) || (Math.abs(q.x - c.x) < 1e-9 && Math.abs(q.y - c.y) < 1e-9)) continue;
-        blocked = inTriangle2(q, a, b, c);
+        blocked = inEar(q, a, b, c);
       }
       if (blocked) continue;
       out.push(ring[ia] as number, ring[i] as number, ring[ic] as number);

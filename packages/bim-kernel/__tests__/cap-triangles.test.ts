@@ -7,7 +7,8 @@
  * Fails on the previous code: the cut from one hole leaves its corner in the
  * ring twice, and the next hole's cut could start from the copy on the far
  * side of it. A 10 x 8 m floor with two 1 m openings, one above the other,
- * exported 145 m² of top face where 78 m² was right.
+ * exported 145 m² of top face where 78 m² was right. A cut could also run
+ * through a corner in line with it that rounding put a hair to one side.
  */
 import { DEFAULT_SETTINGS, type ModelState, type Vec2 } from "../src";
 import { mergeHolesIntoRing, signedArea2, triangulatePolygon2 } from "../src/drawing/cap-triangles";
@@ -62,6 +63,33 @@ describe("the triangles of a face with holes add up to the outline less the hole
       expect(area / M ** 2).toBeCloseTo(netArea(o, hs) / M ** 2, 6);
       expect(tris.filter((t) => signedArea2(t) < -1e-3)).toEqual([]);
     }
+  });
+
+  /** How many times over the triangles cover the face: 1 when it is right. */
+  const cover = (o: Ring, hs: readonly Ring[]) => triangles(o, hs).reduce((sum, t) => sum + Math.abs(signedArea2(t)), 0) / netArea(o, hs);
+
+  test("rows of holes on a turned floor, whose corners line up but for rounding", () => {
+    const wrong: string[] = [];
+    // Metres. A 12-sided hole of 0.5 m at 2 m centres is one that failed: a bridge ran through a corner 5e-13 mm off it.
+    for (const [pitch, r] of [[1, 0.3], [1.5, 0.375], [2, 0.5]] as const) for (const deg of [45, 135, 225]) for (const sides of [4, 12, 24]) {
+      for (let across = 2; across <= 6; across++) for (let up = 1; up <= 5; up++) {
+        const o = turned(rect(0, 0, (across + 0.5) * pitch * M, (up + 0.5) * pitch * M), deg);
+        const hs = Array.from({ length: across * up }, (_, i) => turned(round((Math.floor(i / up) + 0.75) * pitch, ((i % up) + 0.75) * pitch, r, sides), deg));
+        if (Math.abs(cover(o, hs) - 1) > 1e-6) wrong.push(`${across} x ${up} holes of ${sides} sides at ${pitch} m, turned ${deg}: ${cover(o, hs)}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  test("an ear whose far side runs a hair past a corner in line with it", () => {
+    // Three square holes in a row on a floor turned 26.565 degrees. The bridges are clear; the ears weren't.
+    const outline = [{ x: 0, y: 0 }, { x: 10062.305898749053, y: 5031.152949374528 }, { x: 7043.614129124337, y: 11068.53648862396 }, { x: -3018.691769624717, y: 6037.383539249432 }];
+    const holes = [
+      [{ x: 6083.132182998313, y: 4832.988683996203 }, { x: 5229.317214752851, y: 4406.081199873472 }, { x: 5656.224698875581, y: 3552.2662316280093 }, { x: 6510.039667121045, y: 3979.1737157507405 }],
+      [{ x: 4741.491396498439, y: 4162.1682907462655 }, { x: 3887.6764282529766, y: 3735.2608066235352 }, { x: 4314.583912375709, y: 2881.4458383780725 }, { x: 5168.398880621171, y: 3308.353322500803 }],
+      [{ x: 716.5690369988182, y: 2149.707110996455 }, { x: -137.24593124664432, y: 1722.7996268737238 }, { x: 289.66155287608683, y: 868.9846586282613 }, { x: 1143.4765211215492, y: 1295.8921427509924 }],
+    ];
+    expect(cover(outline, holes)).toBeCloseTo(1, 6);
   });
 
   test("a layout that was right keeps its ring, corner for corner", () => {
