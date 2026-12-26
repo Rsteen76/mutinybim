@@ -1,4 +1,7 @@
+import { requiredFixturesOf, type RequiredFixturesSpec, type RequiredFixturesResult } from "@permitzip/bim-calc";
+export type { FixtureTableRow, RequiredFixtureGroup, RequiredFixturesResult, RequiredFixturesSpec } from "@permitzip/bim-calc";
 import {
+  isReadonlyArray,
   add3,
   asElementId,
   builtinPartType,
@@ -40,6 +43,9 @@ import {
   type SystemKind,
   type UnitSystem,
 } from "@permitzip/bim-kernel";
+import { compareDrainFall } from "@permitzip/bim-calc";
+import { gasPressurePair, type GasPressureInput, type GasPressurePair } from "@permitzip/bim-calc";
+export type { GasPressureInput, GasPressurePair } from "@permitzip/bim-calc";
 import { convert, measureIn, type Measure } from "@permitzip/bim-units";
 import { ScriptRunError, type ScriptContext } from "./context";
 import type { PlacedPart, PlanPoint } from "./kit-building";
@@ -47,7 +53,7 @@ import { routes, type MovedRiser, type RouteHandle, type RoutePoint } from "./ki
 import { levelOf } from "./levels";
 import { assertKnownOptions, knownOptionKeys } from "./option-keys";
 import { ScriptReadError, sliceHoldsAll } from "./slice";
-import { onWorking, sliceOf } from "./working";
+import { onCompleteWorking, onWorking, requireWholeRuns, sliceOf } from "./working";
 import { serviceDemand, type ServiceDemandReport, type ServiceDemandSpec } from "./kit-service-demand";
 
 /**
@@ -567,6 +573,17 @@ export interface PlacePlumbingAccessoryResult {
   readonly partTypeId?: string;
 }
 
+export interface MarkOpenEndSpec {
+  /** The pipe segment (its id, or `route.segment(n)`). */
+  readonly segment: string;
+  /** Which end of the segment. */
+  readonly end: "start" | "end";
+  /** Why it stays open ("Air gap over FS-1"). Kept with the mark; 200 characters at most. */
+  readonly reason?: string;
+  /** Take the mark off again, so the end is listed as open once more. */
+  readonly clear?: boolean;
+}
+
 export interface IndirectWasteReviewSpec {
   readonly segment: string;
   readonly end: "start" | "end";
@@ -585,13 +602,15 @@ export type IndirectWasteReview = {
   /** Elevation difference only for a vertical downward outlet without a listed OD. No edge or limit check. */
   readonly gap?: Measure;
 } | {
-  readonly status: "measured" | "review"; readonly reasons: readonly string[];
+  readonly status: "measured" | "review";
+  /** Why a review is not measured: outside_opening, at_or_below_rim, below_minimum, above_maximum, or verify_direction (the end is not a plumb drop, so its projection does not show where it discharges). Empty when measured. */
+  readonly reasons: readonly string[];
   readonly outsideDiameter: Measure; readonly diameterSource: "catalog" | "supplied";
   readonly gap: Measure; readonly edgeMargin: Measure; readonly offsetX: Measure; readonly offsetY: Measure;
 });
 
 export interface ProposeCleanoutsSpec {
-  /** Specific drainage segment ids to inspect (defaults to horizontal drain segments of `system` or the model). */
+  /** Specific drainage segment ids to inspect. Omit for horizontal drains of `system` or the model. An empty list is refused. */
   readonly segments?: readonly string[];
   /** Optional drainage system id or name (used when `segments` is omitted). */
   readonly system?: string;
@@ -627,7 +646,9 @@ export interface StackEntrySpec {
   readonly pipeId: string;
   readonly number?: string;
   readonly name?: string;
+  /** The system letter the tag prints ("S"), at most 24 characters; absent: from the pipe system. */
   readonly systemCode?: string;
+  /** The rooms code the tag prints ("K/L/B1/B2/MBR/PWD/LAUND"), at most 60 characters; absent: from the rooms its branches reach. */
   readonly serves?: string;
 }
 
@@ -1322,7 +1343,69 @@ function levelElevationMm(model: ModelState, levelId: string): number {
 
 // ------------------------------------------------------------------ public API
 
+/** Fall per horizontal run. The source identifies the design detail or the adopted criterion. */
+export interface FallBasis {
+  readonly drop: Measure;
+  readonly per: Measure;
+  readonly source: string;
+}
+export interface DrainFallSpec {
+  readonly segment: string;
+  readonly upstream: "start" | "end";
+  readonly downstream: "start" | "end";
+  readonly design?: FallBasis;
+  readonly minimum?: FallBasis;
+}
+export interface DrainFallReport {
+  readonly segment: string;
+  readonly upstream: "start" | "end";
+  readonly downstream: "start" | "end";
+  readonly planMm: number;
+  readonly modelledDropMm: number;
+  readonly modelledRatio: number | null;
+  readonly design: { readonly ratio: number; readonly source: string } | null;
+  readonly minimum: { readonly ratio: number; readonly source: string } | null;
+  readonly designAgainstMinimum: "meets" | "short" | "unknown";
+  readonly modelAgainstDesign: "meets" | "short" | "unknown";
+}
+
+function readFallBasis(basis: FallBasis | undefined, field: string) {
+  if (basis === undefined) return null;
+  if (!basis || typeof basis.source !== "string" || !basis.source.trim() ||
+      basis.drop?.kind !== "length" || basis.per?.kind !== "length" ||
+      !Number.isFinite(basis.drop.value) || !Number.isFinite(basis.per.value) ||
+      basis.drop.value < 0 || basis.per.value <= 0 || !Number.isFinite(basis.drop.value / basis.per.value)) {
+    throw new ScriptRunError(`plumbing.drainFall needs a sourced ${field} with a nonnegative drop and positive horizontal length (per).`);
+  }
+  return { ratio: basis.drop.value / basis.per.value, source: basis.source.trim() };
+}
+
 export const plumbing = {
+  /** Check only the pressure pair, using the same domain as plumbing.size_gas. */
+  gasPressurePair(inlet: GasPressureInput, drop: GasPressureInput): GasPressurePair {
+    return gasPressurePair(inlet, drop);
+  },
+
+  /**
+   * Mark one end of an indirect waste or condensate pipe as open on purpose, so `open-run-end` and
+   * `checks.openEnds` stop listing it with the ends left open by accident. The mark says the end is
+   * meant to stay open. It does not say the discharge is right: review the air gap and receptor with
+   * `plumbing.reviewIndirectWaste` and the `indirect-waste-no-air-gap` check.
+   */
+  markOpenEnd(ctx: ScriptContext, spec: MarkOpenEndSpec): { readonly segment: string; readonly end: "start" | "end"; readonly marked: boolean } {
+    const status = `kernel.open_end_${spec.end}`;
+    const reason = `${status}_reason`;
+    const clear = spec.clear === true;
+    ctx.edit({
+      type: "set_element_values",
+      elementIds: [spec.segment],
+      values: clear
+        ? { [status]: null, [reason]: null }
+        : { [status]: "open_as_designed", ...(spec.reason !== undefined ? { [reason]: spec.reason } : {}) },
+    });
+    return { segment: spec.segment, end: spec.end, marked: !clear };
+  },
+
   /** Compare a bare indirect waste or condensate outlet with an explicit opening. Projection alone cannot prove capture. */
   reviewIndirectWaste(ctx: ScriptContext, spec: IndirectWasteReviewSpec): IndirectWasteReview {
     return ctx.read<IndirectWasteReview>("plumbing.review_indirect_waste", spec);
@@ -1466,6 +1549,8 @@ export const plumbing = {
   ): PlumbingSizeSystemResult {
     const spec: PlumbingSizeSystemSpec = typeof specOrSystem === "string" ? { system: specOrSystem, ...(opts ?? {}) } : specOrSystem;
     const sys = onWorking(ctx, "plumbing.sizeSystem", (m) => resolvePipeSystem(m, spec.system));
+    // The calc itself refuses a read that leaves out kinds; this also catches a run on one level or zone.
+    if (sliceOf(ctx)?.areaOnly) requireWholeRuns(ctx, "plumbing.sizeSystem", onWorking(ctx, "plumbing.sizeSystem", (m) => elementsOfKind(m.elements, "run_segment").filter((s) => s.systemId === sys.id).map((s) => s.id)));
     const isGas = sys.systemKind === "natural_gas" || serviceOf(sys.systemKind) === "gas";
     const calcId = isGas ? ("plumbing.gas_system" as const) : ("plumbing.size_system" as const);
 
@@ -1842,7 +1927,13 @@ export const plumbing = {
     projectCodeSettings(ctx, "plumbing.proposeCleanouts");
     const { segmentIds, units } = onWorking(ctx, "plumbing.proposeCleanouts", (m) => {
       const units = unitSystemOf(m);
-      if (spec.segments && spec.segments.length > 0) return { segmentIds: [...spec.segments], units };
+      if (spec.segments !== undefined) {
+        const ids = spec.segments;
+        if (!Array.isArray(ids) || ids.length === 0) {
+          throw new ScriptRunError("plumbing.proposeCleanouts needs segments to be a non-empty list. Omit segments to check the named system or all eligible drains.");
+        }
+        return { segmentIds: [...spec.segments], units };
+      }
       const sysId = spec.system ? resolvePipeSystem(m, spec.system).id : null;
       const horizontalDrains = elementsOfKind(m.elements, "run_segment")
         .filter((s) => {
@@ -2017,8 +2108,8 @@ export const plumbing = {
       const direct = m.elements[stack];
       if (direct?.kind === "run_segment" || direct?.kind === "run_fitting") return stack;
       const named = (el: unknown): string | null => {
-        const pipe = Reflect.get(el as object, "pipeId");
-        return Reflect.get(el as object, "kind") === "vertical_run" && typeof pipe === "string" ? pipe : null;
+        const row = asRecord(el);
+        return row?.kind === "vertical_run" && typeof row.pipeId === "string" ? row.pipeId : null;
       };
       if (direct) return named(direct);
       const wanted = stack.trim().toLowerCase();
@@ -2094,13 +2185,13 @@ export const plumbing = {
    * the schedule to routed pipe systems via `set_pipe_insulation`.
    */
   setInsulationSchedule(ctx: ScriptContext, spec: SetInsulationScheduleSpec): SetInsulationScheduleResult {
-    if (!spec || !Array.isArray(spec.rows) || spec.rows.length === 0) {
+    if (!spec || !isReadonlyArray(spec.rows) || spec.rows.length === 0) {
       throw new ScriptRunError(
         'plumbing.setInsulationSchedule requires a non-empty `rows` array, e.g. { rows: [{ systemKinds: ["domestic_hot_water"], belowNominal: units.in(1.5), thickness: units.in(1), material: "fiberglass" }], source: "IECC 2021" }.',
       );
     }
     for (const [idx, row] of spec.rows.entries()) {
-      if (!row || !Array.isArray(row.systemKinds) || row.systemKinds.length === 0) {
+      if (!row || !isReadonlyArray(row.systemKinds) || row.systemKinds.length === 0) {
         throw new ScriptRunError(`plumbing.setInsulationSchedule: rows[${idx}].systemKinds must be a non-empty array of pipe system kinds.`);
       }
       if (row.belowNominal === undefined || row.belowNominal === null) {
@@ -2752,6 +2843,41 @@ export const plumbing = {
     };
   },
 
+  /** Read one constant-section pipe in an explicitly bound direction. Positive means falling downstream. */
+  drainFall(ctx: ScriptContext, spec: DrainFallSpec): DrainFallReport {
+    if (!spec || typeof spec.segment !== "string" || !spec.segment.trim() ||
+        !((spec.upstream === "start" && spec.downstream === "end") || (spec.upstream === "end" && spec.downstream === "start"))) {
+      throw new ScriptRunError("plumbing.drainFall needs a pipe segment and opposite upstream and downstream endpoints (start and end).");
+    }
+    const design = readFallBasis(spec.design, "design");
+    const minimum = readFallBasis(spec.minimum, "minimum");
+    return onWorking(ctx, "plumbing.drainFall", (model): DrainFallReport => {
+      const pipe = model.elements[spec.segment];
+      if (pipe?.kind !== "run_segment" || pipe.domain !== "pipe" || pipe.size.shape !== "pipe") {
+        throw new ScriptRunError(`Read a pipe segment for plumbing.drainFall. Check ${spec.segment} and include run_segment in reads.kinds.`);
+      }
+      const fall = compareDrainFall(pipe[spec.upstream], pipe[spec.downstream], design, minimum);
+      if (!fall) throw new ScriptRunError("The pipe endpoints must have finite coordinates.");
+      return { segment: pipe.id, upstream: spec.upstream, downstream: spec.downstream, ...fall };
+    });
+  },
+
+  /**
+   * Required plumbing fixtures from an occupant load, against the fixture table the person supplies, compared with
+   * the fixtures modelled (idea 52). The kit ships no code table: `table` carries its rows and where they come from,
+   * and the result repeats that source. A group no connection type is mapped to is unknown, never zero; a load that
+   * can't be read is unknown, never a pass. Read-only; needs `reads: { all: true }`.
+   */
+  requiredFixtures(ctx: ScriptContext, spec: RequiredFixturesSpec): RequiredFixturesResult {
+    return onCompleteWorking(ctx, "plumbing.requiredFixtures", (m) => {
+      try {
+        return requiredFixturesOf(m, spec);
+      } catch (error) {
+        if (error instanceof RangeError) throw new ScriptRunError(error.message);
+        throw error;
+      }
+    }, "plumbing.requiredFixtures counts fixtures and spaces in the active phase, so it needs reads: { all: true }.");
+  },
   /**
    * Domestic water and sewer demand for a utility service-availability letter
    * (`plumbing.service_demand`): a unit mix (`{ "1BR": 120, "2BR": 80 }`, or the

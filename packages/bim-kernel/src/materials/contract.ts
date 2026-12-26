@@ -1,4 +1,7 @@
+import { isReadonlyArray } from "../is-readonly-array";
 import { defineExtensionPoint } from "../packs/contract";
+import type { ClearanceFace } from "../part-model/faces";
+import { materialPaintSchema, PAINT_FITS, type MaterialPaint, type PaintFit } from "./painting";
 import { isMaterialLayerFunction, KNOWN_MATERIAL_LAYER_FUNCTIONS, type MaterialLayerSet } from "../types";
 
 /**
@@ -148,6 +151,12 @@ export interface MaterialTextureMaps {
   readonly rotationDeg?: number;
   /** Normal-map strength multiplier in [0, 4] (default 1). */
   readonly normalScale?: number;
+  /** What is painted on it (`painting.ts`), over its color. Used in place of the maps and pattern it covers. */
+  readonly paint?: MaterialPaint;
+  /** How `paint` is laid: `repeat` at its real tile size (the default), or `once`, fitted to each side it is on. */
+  readonly fit?: PaintFit;
+  /** The sides `paint` is on, in the object's own frame, with `fit: "once"`. Absent: all of them. */
+  readonly faces?: readonly ClearanceFace[];
 }
 
 export const MATERIAL_CUT_HATCHES = ["solid", "diagonal", "cross", "none"] as const;
@@ -205,6 +214,12 @@ export interface MaterialDef {
   readonly shgc?: number;
   /** Diffuse visible Light Reflectance Value (LRV) in [0, 1] (CIE Y linear reflectance). */
   readonly reflectance?: number;
+  /**
+   * `true`: `color` and `opacity` are only how it looks on screen, not a measured surface (an IFC import's material
+   * made from its file's colour). Light and sightline reads then take no reflectance from the colour and judge glass
+   * by opacity alone, never by name. A stated `reflectance` or `visibleTransmittance` still counts. Absent: as before.
+   */
+  readonly displayColorOnly?: true;
   /** Visible light transmittance (T_vis) in [0, 1] for glazing or translucent materials (0 = opaque). */
   readonly visibleTransmittance?: number;
   /** Initial solar reflectance in [0, 1] (whole solar spectrum, as a roofing product is rated; 1 - solar absorptance). */
@@ -327,6 +342,13 @@ export function materialRowProblems(items: readonly MaterialDef[]): string[] {
           out.push(`material ${item.id} textures.${slot} must be an https://, relative /..., or base64 data:image URI`);
         }
       }
+      if (item.textures.paint !== undefined) {
+        const read = materialPaintSchema.safeParse(item.textures.paint);
+        if (!read.success) out.push(`material ${item.id} textures.paint: ${read.error.issues[0]?.message ?? "can't be read"}`);
+      }
+      if (item.textures.fit !== undefined && !PAINT_FITS.includes(item.textures.fit)) {
+        out.push(`material ${item.id} textures.fit must be ${PAINT_FITS.join(" or ")}`);
+      }
       if (item.textures.tileWidthMm !== undefined && (!Number.isFinite(item.textures.tileWidthMm) || item.textures.tileWidthMm <= 0)) {
         out.push(`material ${item.id} textures.tileWidthMm must be > 0`);
       }
@@ -360,16 +382,20 @@ export const MATERIAL_LAYER_SET_POINT = defineExtensionPoint<MaterialLayerSet>({
 export function materialLayerSetRowProblems(items: readonly MaterialLayerSet[]): string[] {
   const out: string[] = [];
   for (const item of items) {
-    if (typeof item.id !== "string" || item.id.trim().length === 0) {
+    if (!item || typeof item.id !== "string" || item.id.trim().length === 0) {
       out.push("material layer set has no id");
       continue;
     }
-    if (!Array.isArray(item.layers) || item.layers.length === 0) {
+    if (!isReadonlyArray(item.layers) || item.layers.length === 0) {
       out.push(`material layer set ${item.id} has no layers`);
       continue;
     }
     for (let i = 0; i < item.layers.length; i++) {
-      const layer = item.layers[i]!;
+      const layer = item.layers[i];
+      if (!layer || typeof layer !== "object" || isReadonlyArray(layer)) {
+        out.push(`material layer set ${item.id} layer ${i + 1} must be a record`);
+        continue;
+      }
       if (typeof layer.materialId !== "string" || layer.materialId.trim().length === 0) {
         out.push(`material layer set ${item.id} layer ${i + 1} has no materialId`);
       }
@@ -380,6 +406,9 @@ export function materialLayerSetRowProblems(items: readonly MaterialLayerSet[]):
         out.push(`material layer set ${item.id} layer ${i + 1} function must be a string`);
       } else if (typeof layer.function === "string" && !isMaterialLayerFunction(layer.function)) {
         out.push(`material layer set ${item.id} layer ${i + 1} function "${layer.function}" is not one of ${KNOWN_MATERIAL_LAYER_FUNCTIONS.join(", ")}, or an add-on's <pack>.<word>`);
+      }
+      if (layer.studSpace !== undefined && typeof layer.studSpace !== "boolean") {
+        out.push(`material layer set ${item.id} layer ${i + 1} studSpace must be true or false`);
       }
     }
   }

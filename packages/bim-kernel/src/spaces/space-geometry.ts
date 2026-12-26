@@ -113,11 +113,11 @@ export function selfIntersects(outline: readonly Vec2[]): boolean {
 export type OutlineFault = "too_few_corners" | "not_a_number" | "crosses_itself" | "too_small";
 
 /** The first thing that stops an outline from enclosing an area, or null when nothing does. */
-export function outlineFault(outline: readonly Vec2[]): OutlineFault | null {
+export function outlineFault(outline: readonly Vec2[], minAreaMm2 = MIN_SPACE_AREA_MM2): OutlineFault | null {
   if (outline.length < 3) return "too_few_corners";
   if (outline.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return "not_a_number";
   if (selfIntersects(outline)) return "crosses_itself";
-  if (outlineAreaMm2(outline) < MIN_SPACE_AREA_MM2) return "too_small";
+  if (outlineAreaMm2(outline) < minAreaMm2) return "too_small";
   return null;
 }
 
@@ -220,13 +220,17 @@ export function calibrateTwoPoints(a: Vec2, b: Vec2, distanceMm: number, opts: {
 export function parseDrawingScale(text: string): number | null {
   const t = text.trim().replace(/[″”]/g, '"').replace(/[′’]/g, "'");
   const ratio = /^1\s*:\s*(\d+(?:\.\d+)?)$/.exec(t);
-  if (ratio) return Number(ratio[1]);
+  if (ratio) {
+    const scale = Number(ratio[1]);
+    return Number.isFinite(scale) && scale > 0 ? scale : null;
+  }
   const m = /^(\d+(?:\s+\d+)?(?:\/\d+)?|\d*\.\d+)\s*"\s*=\s*(\d+(?:\.\d+)?)\s*'(?:\s*-?\s*(\d+(?:\.\d+)?)\s*"?)?$/.exec(t);
   if (!m) return null;
   const paperIn = fractionInches(m[1] ?? "");
   const realIn = Number(m[2]) * 12 + (m[3] ? Number(m[3]) : 0);
   if (!(paperIn > 0) || !(realIn > 0)) return null;
-  return realIn / paperIn;
+  const scale = realIn / paperIn;
+  return Number.isFinite(scale) && scale > 0 ? scale : null;
 }
 
 function fractionInches(s: string): number {

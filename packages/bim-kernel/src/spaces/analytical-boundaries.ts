@@ -2,6 +2,7 @@
 
 import { convert } from "@permitzip/bim-units";
 import { assemblyThermalSummary, MATERIAL_LAYER_SET_KEY, type AssemblyThermalSummary } from "../elements/material-layers";
+import { cleanPolygon, clipPolygonToConvex, uncoveredPolygonPieces } from "../drawing/polygon-clip";
 import { elementTypeValue } from "../elements/types";
 import { hostLineOf, OPENING_SILL_KEY } from "../hosting/rows";
 import { hostVoidsOf } from "../hosting/voids";
@@ -10,14 +11,14 @@ import { layerSetIn, materialLayerSetCatalogue, materialIn } from "../materials/
 import { activePackSet } from "../packs/scope";
 import type { PackSet } from "../packs/set";
 import type { Vec3 } from "../parts";
-import { wallBodyProfile } from "../placement/surface-bind";
+import { sampleWallProfileMm, wallBodyProfile } from "../placement/surface-bind";
 import { signedArea } from "../propose/perimeter";
 import { isBuildingStoryLevel, isRoofDatumLevel } from "../routing/levels-across";
 import { elementsOfKind, recordsOfKinds } from "../store";
 import { elementLevel, surfaceFaceKinds, surfaceFaceRow } from "../surfaces/faces";
-import { surfacesAt, type LinkedSurfaceSource, type SurfaceOrigin } from "../surfaces/surfaces-at";
+import { roofedPointIn, surfacesAt, type LinkedSurfaceSource, type SurfaceOrigin } from "../surfaces/surfaces-at";
 import type { BimElement, ElementId, Level, MaterialLayerSet, ModelState, Opening, Vec2, Wall, WallBodyPoint } from "../types";
-import { boundaryFactsIn, type BoundaryFact } from "./boundary-facts";
+import { boundaryFactsIn, sideBeyondEdge, type BoundaryFact } from "./boundary-facts";
 import {
   isAirVoidSpace,
   pairVerticalVoidBoundary,
@@ -31,7 +32,7 @@ import {
   type VerticalVoidLink,
   type WallEdgeAdjacency,
 } from "./boundary-semantics";
-import { ancestorsOf, childrenOf, leafSpaces } from "./nesting";
+import { childrenOf, leafSpaces } from "./nesting";
 import { boxOf, cleanOutline, containsPoint, MM2_PER_M2, outlineAreaMm2, spaceOutlines } from "./space-geometry";
 import { spaceAt, spaceMeasure, spacesOnLevel } from "./space-index";
 import type { BoundaryRef, Space } from "./types";
@@ -795,33 +796,6 @@ function wallOnLevel(elements: Elements, wall: Wall, levelId: ElementId | undefi
   return true;
 }
 
-/** Sample a wall's `bodyProfile` (or flat height) at distance `sMm` from wall start, returning mm above wall's level. */
-function sampleWallProfileMm(el: BimElement, sMm: number, defaultHeightMm: number): { readonly baseMm: number; readonly topMm: number } {
-  const profile = wallBodyProfile(el);
-  if (!profile || profile.length < 2) {
-    const h = el.kind === "wall" && Number.isFinite(el.height) && el.height > 0 ? el.height : defaultHeightMm;
-    return { baseMm: 0, topMm: h };
-  }
-  let stretch: readonly [WallBodyPoint, WallBodyPoint] | null = null;
-  for (let i = 0; i + 1 < profile.length; i++) {
-    const p = profile[i] as WallBodyPoint;
-    const q = profile[i + 1] as WallBodyPoint;
-    if (q.atMm - p.atMm < 1e-6) continue;
-    stretch = [p, q];
-    if (sMm <= q.atMm) break;
-  }
-  if (!stretch) {
-    const first = profile[0] as WallBodyPoint;
-    return { baseMm: first.baseMm, topMm: first.topMm };
-  }
-  const [p, q] = stretch;
-  const t = (sMm - p.atMm) / (q.atMm - p.atMm);
-  return {
-    baseMm: p.baseMm + (q.baseMm - p.baseMm) * t,
-    topMm: p.topMm + (q.topMm - p.topMm) * t,
-  };
-}
-
 function hasVaryingBodyProfile(el: BimElement | undefined): el is Wall & { readonly bodyProfile: readonly WallBodyPoint[] } {
   if (!el || el.kind !== "wall" || !el.bodyProfile || el.bodyProfile.length < 2) return false;
   const first = el.bodyProfile[0] as WallBodyPoint;
@@ -1008,7 +982,7 @@ export function resolveSpaceVerticalBounds(
   const baseElevationMm = level?.elevationMm ?? 0;
 
   const outlines = spaceOutlines(elements, space).map(normalizeCcwOutline).filter((o) => o.length >= 3);
-  const probe = outlines[0] ? interiorPointOfOutline(outlines[0]) : { x: 0, y: 0 };
+  const probe = outlines[0] ? roofedPointIn(model, outlines[0], interiorPointOfOutline(outlines[0])) : { x: 0, y: 0 };
 
   const at = surfacesAt(
     model,
@@ -1173,19 +1147,9 @@ export function resolveSpaceVerticalBounds(
 // ---------------------------------------------------------------- adjacency probing
 
 function probeSpaceOtherSide(elements: Elements, space: Space, levelId: ElementId | undefined, a: Vec2, b: Vec2): WallEdgeAdjacency {
-  if (!levelId) return { kind: "outside" };
-  const len = Math.hypot(b.x - a.x, b.y - a.y);
-  if (len < LEN_EPS_MM) return { kind: "outside" };
-  // CCW outline: outward normal is to the right of a -> b.
-  const nx = (b.y - a.y) / len;
-  const ny = -(b.x - a.x) / len;
-  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-  const own = new Set<string>([space.id, ...ancestorsOf(elements, space).map((p) => p.id)]);
-  for (const d of PROBES_MM) {
-    const hit = spaceAt(elements, levelId, { x: mid.x + nx * d, y: mid.y + ny * d });
-    if (hit && !own.has(hit.id)) return { kind: "surface", adjacentSpaceId: hit.id };
-  }
-  return { kind: "outside" };
+  if (!levelId || Math.hypot(b.x - a.x, b.y - a.y) < LEN_EPS_MM) return { kind: "outside" };
+  const side = sideBeyondEdge(elements, space, levelId, a, b);
+  return side.kind === "space" ? { kind: "surface", adjacentSpaceId: side.spaceId } : { kind: "outside" };
 }
 
 function findAdjacentSpaceOnLevel(elements: Elements, levels: readonly Level[], probe: Vec2, excludeId: ElementId): Space | null {
@@ -1482,16 +1446,10 @@ export function polygonOverlapAreaMm2(polyA: readonly Vec2[], polyB: readonly Ve
   return totalMm2;
 }
 
-/**
- * Compare outward-facing 3D polygons in a shared local frame. A separation
- * along the normal (e.g. a wall's thickness) is independent of alignment in
- * the plane. The caller establishes adjacency and allowed separation.
- * Return null for degenerate, same-facing or nonparallel faces. An overlap
- * says nothing about which boundary condition applies to the remainder.
- */
-export function opposingFaceOverlap(
-  a: readonly Vec3[], b: readonly Vec3[],
-): { readonly areaM2: number; readonly coversSmaller: boolean } | null {
+function opposingFrame(a: readonly Vec3[], b: readonly Vec3[], toleranceMm: number) {
+  const origin = a[0];
+  const second = b[0];
+  if (!origin || !second) return null;
   const av = polygonVectorAreaMm2(a);
   const bv = polygonVectorAreaMm2(b);
   if (!(dot3(av, bv) < 0)) return null;
@@ -1503,7 +1461,7 @@ export function opposingFaceOverlap(
   const n = unit(sub3(unit(av), unit(bv)));
   for (const face of [a, b]) {
     const from = face[0]!;
-    if (face.some((v) => Math.abs(dot3(sub3(v, from), n)) > COPLANAR_TOL_MM)) return null;
+    if (face.some((v) => Math.abs(dot3(sub3(v, from), n)) > toleranceMm)) return null;
   }
   const x = unit(cross3(n, Math.abs(n[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0]));
   const y = cross3(n, x);
@@ -1513,6 +1471,54 @@ export function opposingFaceOverlap(
   };
   const pa = a.map(project);
   const pb = b.map(project);
+  const offset = dot3(sub3(second, origin), n);
+  return { pa, pb, offset, x, y, n, origin };
+}
+
+/** Partition two opposing convex faces without moving either plane. All
+ * pieces retain the winding of their source. The caller establishes whether
+ * the gap represents a real host and what happens on the uncovered parts. */
+export function partitionOpposingFaces(a: readonly Vec3[], b: readonly Vec3[]) {
+  const frame = opposingFrame(a, b, LEN_EPS_MM);
+  if (!frame) return null;
+  const { pa, pb, offset, x, y, n, origin } = frame;
+  const reversed = [...pb].reverse();
+  if (!isOutlineConvex(pa) || !isOutlineConvex(reversed)) return null;
+  const shared = cleanPolygon(clipPolygonToConvex(pa, reversed), LEN_EPS_MM);
+  const areaM2 = outlineAreaMm2(shared) / MM2_PER_M2;
+  if (shared.length < 3 || !(areaM2 > 0)) return null;
+  const restA = uncoveredPolygonPieces(pa, [shared]);
+  const restB = uncoveredPolygonPieces(reversed, [shared]);
+  if (!restA || !restB) return null;
+  const side = (rest: Vec2[][], other: boolean) => {
+    const lift = (ring: readonly Vec2[]) => {
+      const verts = ring.map((p): Vec3 => {
+        const coord = (i: 0 | 1 | 2) => origin[i] + p.x * x[i] + p.y * y[i] + (other ? offset * n[i] : 0);
+        return [coord(0), coord(1), coord(2)];
+      });
+      return other ? verts.reverse() : verts;
+    };
+    return {
+      common: lift(shared),
+      remainder: rest.map((piece) => ({ vertices: lift(piece), areaM2: outlineAreaMm2(piece) / MM2_PER_M2 })),
+    };
+  };
+  return { first: side(restA, false), second: side(restB, true), separationMm: offset, areaM2 };
+}
+
+/**
+ * Compare outward-facing 3D polygons in a shared local frame. A separation
+ * along the normal (e.g. a wall's thickness) is independent of alignment in
+ * the plane. The caller establishes adjacency and allowed separation.
+ * Return null for degenerate, same-facing or nonparallel faces. An overlap
+ * says nothing about which boundary condition applies to the remainder.
+ */
+export function opposingFaceOverlap(
+  a: readonly Vec3[], b: readonly Vec3[],
+): { readonly areaM2: number; readonly coversSmaller: boolean } | null {
+  const frame = opposingFrame(a, b, COPLANAR_TOL_MM);
+  if (!frame) return null;
+  const { pa, pb } = frame;
   const smaller = Math.min(outlineAreaMm2(pa), outlineAreaMm2(pb));
   if (!(smaller > 0)) return null;
   const overlap = Math.min(smaller, polygonOverlapAreaMm2(pa, pb));
@@ -1904,11 +1910,15 @@ function extractOutlineSurfaces(
         : { kind: "outside" };
   }
 
-  const atProbe = surfacesAt(
+  const readAt = (point: Vec2) => surfacesAt(
     model,
-    { point: probe, ...(spaceLevelIdOf(space) ? { levelId: spaceLevelIdOf(space) } : {}), elevationMm: baseZ },
+    { point, ...(spaceLevelIdOf(space) ? { levelId: spaceLevelIdOf(space) } : {}), elevationMm: baseZ },
     opts?.linked ?? [],
   );
+  const atProbe = readAt(probe);
+  // The roof is read off its openings, as the room's height is, so both come from one roof.
+  const roofProbe = roofedPointIn(model, outline2, probe);
+  const atRoof = roofProbe === probe ? atProbe : readAt(roofProbe);
   const floorSourceId = !spaceIsVoid && atProbe.ok && atProbe.floor ? originElementId(atProbe.floor.source) : undefined;
   const floorSourceEl = floorSourceId ? elements[floorSourceId] : undefined;
   const floorLayerSetId = materialLayerSetIdOf(elements, floorSourceEl);
@@ -1964,8 +1974,8 @@ function extractOutlineSurfaces(
       : { kind: "outside" };
   }
 
-  const roofAboveId = !aboveIsVoid && atProbe.ok && atProbe.roof ? originElementId(atProbe.roof.source) : undefined;
-  const structAboveId = !aboveIsVoid && atProbe.ok && atProbe.structureAbove ? originElementId(atProbe.structureAbove.source) : undefined;
+  const roofAboveId = !aboveIsVoid && atRoof.ok && atRoof.roof ? originElementId(atRoof.roof.source) : undefined;
+  const structAboveId = !aboveIsVoid && atRoof.ok && atRoof.structureAbove ? originElementId(atRoof.structureAbove.source) : undefined;
   const topElId = aboveIsVoid
     ? undefined
     : topCategory === "roof"

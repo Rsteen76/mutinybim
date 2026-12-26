@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { branchAcceptsEdits, branchModelId, MODEL_SETTINGS_MERGE_ID, parseBranchModelId, type BranchRef, type MergeConflict } from "@permitzip/bim-kernel";
-import { MERGE_INTO_MAIN_SCRIPT_ERROR, mergeProposalChecksAsync, type MergeProposalChecks, type ScriptBranchRebaseResolution, type SliceBranchInfo, type SliceBranchProposal } from "@permitzip/bim-script";
+import { branchAcceptsEdits, branchModelId, openRebaseChild, MODEL_SETTINGS_MERGE_ID, parseBranchModelId, type BranchRef, type MergeConflict } from "@permitzip/bim-kernel";
+import { MERGE_INTO_MAIN_SCRIPT_ERROR, mergeProposalChecksAsync, type MergeProposalChecks, type ScriptPullRequest, type ScriptBranchMergeIntoResolution, type ScriptBranchRebaseResolution, type SliceBranchInfo, type SliceBranchProposal } from "@permitzip/bim-script";
 import type { AgentSession, BranchMergeIntoResult } from "@permitzip/bim-sync";
+import { NO_AREA } from "./area";
 import type { Extra } from "./caller";
 import type { ModelAccess, ModelArgs, ToolResult } from "./host";
 
@@ -145,6 +146,8 @@ export interface CallerBranchActions {
 
 /** A proposal as the host's review store would save it: the branch and target heads and the parts it pins. */
 export interface BranchProposalPlan {
+  /** Nested destination pinned by a hosted review. Absent for Main. */
+  readonly targetId?: string;
   readonly branchId: string;
   readonly branchName: string;
   /** "Main", or the parent branch's name for a nested branch. */
@@ -158,10 +161,13 @@ export interface BranchProposalPlan {
   readonly conflicts: readonly { readonly elementId: string; readonly words: string }[];
   /** This person's open proposal for the branch, which saving refreshes. */
   readonly refreshes?: string;
+  /** A hosted discussion must keep its identity and version through approval. */
+  readonly pull?: { readonly id: string; readonly version: number };
   readonly checksWords?: string;
 }
 export type BranchProposalPlanResult =
-  | { readonly status: "planned"; readonly plan: BranchProposalPlan }
+  // Findings describe the preview. Keep them out of the plan that binds approval.
+  | { readonly status: "planned"; readonly plan: BranchProposalPlan; readonly checkResults?: ScriptPullRequest["checks"] }
   | { readonly status: "refused"; readonly message: string };
 
 /** A merge proposal a host keeps: the branch's proposal as scripts read it, and which branch it is. */
@@ -390,6 +396,42 @@ export async function listSessionBranches(session: AgentSession): Promise<readon
   return reply.type === "branches" ? reply.branches : [];
 }
 
+/**
+ * The branch a caller names, by id or by name, on the model a session is open on: null for Main. The server lists only
+ * the branches this caller may see, so one they can't see reads like one that doesn't exist. Every host asks here.
+ * Open the session with `NO_AREA`: this reads no element.
+ */
+export async function branchIdNamed(session: AgentSession, name: string): Promise<string | null> {
+  if (!session.branchesAvailable()) throw new Error(`This model server does not support hosted branches; cannot target branch "${name}".`);
+  const resolved = resolveBranchTarget(await listSessionBranches(session), name);
+  if (!resolved.ok) throw new Error(resolved.message);
+  return resolved.branchId;
+}
+
+/**
+ * Where a branch's revision numbers start: its parent and the parent's revision. Null on Main.
+ *
+ * A rebase folds the branch's own revisions and counts again from the parent's, so the same number can come back
+ * with other work under it. A rebase always moves the start to a later revision, or to another parent once its own
+ * has merged. An edit or an undo never moves it. So a revision and this together name one state of the branch.
+ *
+ * `known`: the server's branch list, which names each branch's parent (the session's own record doesn't).
+ */
+export function branchStartOf(branch: BranchRef | null | undefined, known: readonly BranchRef[]): string | null {
+  if (!branch) return null;
+  const parent = known.find((b) => b.branchId === branch.branchId)?.parentBranchId;
+  return `${parent ?? "main"}@${branch.baseRevision}`;
+}
+
+export const BRANCH_REBASED = "The branch was rebased since the preview, so its revisions are numbered again and the preview's base revision is other work now.";
+
+/** `branchStartOf` for the line a session is on. Main asks the server nothing. */
+export async function sessionBranchStart(session: AgentSession): Promise<string | null> {
+  const branch = session.branch?.() ?? null;
+  if (!branch) return null;
+  return branchStartOf(branch, typeof session.branchesAvailable === "function" ? await listSessionBranches(session) : []);
+}
+
 /** Converts a kernel `BranchRef` to the script slice's branch metadata shape. */
 export function toSliceBranchInfo(ref: BranchRef, proposals: Proposals = []): SliceBranchInfo {
   // Only an open branch has an open proposal: one merged or closed since has nothing left to review.
@@ -507,7 +549,9 @@ export async function rebaseBranchSession(input: {
       message: `Branch "${current.name}" (${current.branchId}) is ${current.state} and cannot be rebased.`,
     };
   }
-  if (onto === "main" && current.parentBranchId !== undefined) {
+  // A server that reads `onto` decides it (a branch whose parent already merged into Main rebases onto Main);
+  // an older one would rebase onto the parent, so it is refused here.
+  if (onto === "main" && current.parentBranchId !== undefined && !session.mergeIntoAvailable()) {
     return { status: "refused", message: REBASE_ONTO_MAIN_NESTED_WORDS };
   }
   const reply = await session.request({
@@ -549,6 +593,34 @@ export async function rebaseBranchSession(input: {
   };
 }
 
+/**
+ * Whether `branch` now goes to Main: it started from Main, or every branch above it already merged
+ * into its own parent up to Main (re-parent on merge). A parent missing from the list answers no;
+ * the model server decides again either way.
+ */
+export function parentLineMergedIntoMain(branch: BranchRef, known: readonly BranchRef[]): boolean {
+  if (branch.parentBranchId === undefined) return true;
+  const byId = new Map<string, BranchRef>();
+  for (const ref of known) if (ref.baseModelId === branch.baseModelId) byId.set(ref.branchId, ref);
+  const seen = new Set([branch.branchId]);
+  for (let at = branch; at.parentBranchId !== undefined;) {
+    const parent = byId.get(at.parentBranchId);
+    if (!parent || parent.state !== "merged" || seen.has(parent.branchId)) return false;
+    seen.add(parent.branchId);
+    at = parent;
+  }
+  return true;
+}
+
+/**
+ * Find a visible copy that still depends on this fork, including through merged
+ * intermediates. The authority still checks the full lineage when saving.
+ */
+export function rebaseChildRefusal(branch: BranchRef, known: readonly BranchRef[]): string | null {
+  const child = openRebaseChild(branch, known);
+  return child ? `Cannot rebase while the open child copy ${JSON.stringify(child.name)} (${child.branchId}) depends on this branch's history. Review its changes, then merge it or close it if unneeded before rebasing.` : null;
+}
+
 export const REBASE_ONTO_MAIN_NESTED_WORDS =
   "This branch was started from another branch, so it rebases onto that branch. Merge it into its parent (branches.mergeInto), or start a branch from Main for work that goes straight to Main.";
 export const MERGE_INTO_UNAVAILABLE_WORDS =
@@ -561,7 +633,7 @@ export interface MergeIntoSessionInput {
   readonly source?: string;
   readonly target: string;
   readonly summary?: string;
-  readonly resolutions?: readonly ScriptBranchRebaseResolution[];
+  readonly resolutions?: readonly ScriptBranchMergeIntoResolution[];
   readonly closeSource?: boolean;
   /** true: plan only, nothing saved. */
   readonly preview: boolean;
@@ -609,7 +681,7 @@ export async function mergeIntoBranchSession(input: MergeIntoSessionInput): Prom
     target: resolved.target.branchId,
     ...(input.preview ? { preview: true } : {}),
     ...(input.summary ? { summary: input.summary } : {}),
-    ...(input.resolutions && input.resolutions.length > 0 ? { resolutions: [...input.resolutions] } : {}),
+    ...(input.resolutions && input.resolutions.length > 0 ? { resolutions: input.resolutions.map(r => "elementIds" in r ? { choose: r.choose, elementIds: [...r.elementIds] } : r) } : {}),
     ...(input.closeSource ? { closeSource: true } : {}),
     ...(input.expect ? { expect: input.expect } : {}),
   });
@@ -791,7 +863,7 @@ export function sessionBranchActions(store?: ActiveBranchStore, proposals: Merge
             (preview && (preview.branchId !== current.branchId || preview.branchHead !== revision))) {
           return { status: "refused", message: "The branch changed while preparing the proposal. Preview it again." };
         }
-        const checks = await mergeProposalChecksAsync(head, changed);
+        const checks = await mergeProposalChecksAsync(head, changed, preview ? { comparison: preview, removedOpeningHostIds: preview.removedOpeningHostIds } : {});
         // A branch can advance while the checker yields between sheet batches.
         const after = session.branch();
         if (!after || after.modelId !== current.modelId || !branchAcceptsEdits(after.state) || session.revision() !== revision) {
@@ -852,7 +924,7 @@ function toolResultErrorText(result: ToolResult): string {
 function makeProbeOpener(host: BranchRoutableHost): ProbeOpener | null {
   if (host.withModel) {
     const open = host.withModel.bind(host);
-    return (extra, args, work) => open(extra, args, work);
+    return (extra, args, work) => open(extra, { ...args, level: NO_AREA }, work);
   }
   if (host.withArea) {
     const openArea = host.withArea.bind(host);
@@ -896,15 +968,7 @@ async function resolveRoutedModelArgs<T extends ModelArgs>(
     const resolvedBranchId = await openProbe(
       extra,
       { project_id: validated.project_id, model_id: baseModelId, branch: "main" },
-      async (probe) => {
-        if (!probe.branchesAvailable()) {
-          throw new Error(`This model server does not support hosted branches; cannot target branch "${targetBranch}".`);
-        }
-        const known = await listSessionBranches(probe);
-        const resolved = resolveBranchTarget(known, targetBranch);
-        if (!resolved.ok) throw new Error(resolved.message);
-        return resolved.branchId;
-      },
+      (probe) => branchIdNamed(probe, targetBranch),
     );
     const next = {
       ...validated,

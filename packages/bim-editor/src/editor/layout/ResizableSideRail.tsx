@@ -2,7 +2,12 @@
 
 import { createPortal } from 'react-dom'
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react'
-import { PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, PanelsTopLeft, SlidersHorizontal } from 'lucide-react'
+import PanelLeftClose from 'lucide-react/icons/panel-left-close'
+import PanelLeftOpen from 'lucide-react/icons/panel-left-open'
+import PanelRightClose from 'lucide-react/icons/panel-right-close'
+import PanelRightOpen from 'lucide-react/icons/panel-right-open'
+import PanelsTopLeft from 'lucide-react/icons/panels-top-left'
+import SlidersHorizontal from 'lucide-react/icons/sliders-horizontal'
 import { Button } from '@permitzip/bim-ui'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip'
 import { cn } from '../../ui/cn'
@@ -10,6 +15,7 @@ import { useLayoutPrefs } from './LayoutPrefsProvider'
 import { clampLayoutWidth, LAYOUT_WIDTH_MAX_PX } from '../../contracts/building-model/layout-prefs'
 import { useWorkspace } from './Workspace'
 import { RailResizeHandle } from './RailResizeHandle'
+import { typingInField } from '../input/typing-in-field'
 
 /** Properties' saved layout (`bim_ui_layout_prefs.surface`). */
 export const PROPERTIES_SURFACE = 'properties'
@@ -20,12 +26,6 @@ export const SIDE_RAIL_COLLAPSED_KEY = 'whole'
 export const SIDE_RAIL_STRIP_PX = 36
 /** Default non-conflicting single-key shortcuts for collapsing the left/right rails (avoids host Cmd+B / Cmd+Shift+K / Cmd+J). */
 export const DEFAULT_SIDEBAR_SHORTCUTS = { left: '[', right: ']' } as const
-
-function isTypingTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const tag = target.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
-}
 
 interface Props {
   /** Which side of the screen the sidebar sits on; its drag edge is the inner one. */
@@ -123,7 +123,7 @@ export function ResizableSideRail({ side, surface, title, defaultWidthPx, defaul
     if (!resolvedShortcut || focused) return
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
-      if (isTypingTarget(e.target)) return
+      if (typingInField(e.target)) return
       if (e.key === resolvedShortcut) {
         e.preventDefault()
         setCollapsed(!collapsed)

@@ -213,11 +213,15 @@ function viewerWith(entries: Record<string, ReturnType<typeof fakeModel>["model"
 describe("the viewer applies the tone to the linked model", () => {
   it("applies the current storey and plan filters when a replacement file arrives", async () => {
     const { model, calls } = fakeModel({ IFCROOF: [8], IFCSPACE: [9] });
+    const listeners: Array<() => void> = [];
+    const event = () => ({ add: (listener: () => void) => { listeners.push(listener); } });
     const storey = (id: number, ids: number[]) => ({ localId: id, children: ids.map((localId) => ({ localId })) });
     Object.assign(model, {
       getCoordinates: async () => [0, 0, 0],
       getSpatialStructure: async () => ({ category: "IFCBUILDINGSTOREY", children: [storey(1, [7, 8, 9]), storey(2, [10])] }),
       getItemsData: async () => [{ Name: { value: "Level 1" } }, { Name: { value: "Level 2" } }],
+      tiles: { onItemSet: event(), onItemUpdated: event(), onItemDeleted: event() },
+      onViewUpdated: event(),
     });
     const viewer = viewerWith({});
     Object.assign(viewer, {
@@ -229,6 +233,13 @@ describe("the viewer applies the tone to the linked model", () => {
       invalidateShadows: jest.fn(),
     });
     await viewer.addReference({ id: "arch", label: "New file", discipline: "architecture", bytes: new ArrayBuffer(8) });
+    // A piece of the link that arrives later, with nobody touching the page, is drawn too.
+    for (const arrived of listeners) {
+      Object.assign(viewer, { redrawAsked: false });
+      arrived();
+      expect(viewer).toMatchObject({ redrawAsked: true });
+    }
+    expect(listeners).toHaveLength(4);
     expect(calls).toEqual([
       ["setVisible", undefined, false],
       ["setVisible", [7, 8, 9], true],
@@ -299,11 +310,41 @@ describe("the viewer applies the tone to the linked model", () => {
     expect(viewer.referencePickRoot.children[0]).toBe(current);
   });
 
+  it("distinguishes a single identifier containing commas from two identifiers", () => {
+    expect(sameReferenceTone({ ...NORMAL_REFERENCE_TONE, hiddenGlobalIds: ["a,b"] }, { ...NORMAL_REFERENCE_TONE, hiddenGlobalIds: ["a", "b"] })).toBe(false);
+  });
+
+  it("ignores a delayed GlobalId lookup after restoring a link", async () => {
+    const { model, calls } = fakeModel();
+    let release: (ids: number[]) => void = () => {};
+    const delayed = new Promise<number[]>(resolve => { release = resolve; });
+    Object.assign(model, { getLocalIdsByGuids: () => delayed });
+    const viewer = viewerWith({ arch: model });
+    const pending = viewer.setReferenceTone("arch", { ...NORMAL_REFERENCE_TONE, hiddenGlobalIds: ["old"] });
+    await viewer.setReferenceTone("arch", NORMAL_REFERENCE_TONE);
+    release([7]);
+    await pending;
+    expect(calls).not.toContainEqual(["setVisible", [7], false]);
+  });
+
   it("a hidden category is switched off and stays off", async () => {
     const { model, calls } = fakeModel({ IFCDOOR: [3, 4] });
     const viewer = viewerWith({ arch: model });
     await viewer.setReferenceTone("arch", referenceTone(resolveReferenceDisplay({ visible: true, halftone: true, categories: { IFCDOOR: { visible: false } } }, "3d", "architecture")));
     expect(calls).toContainEqual(["setVisible", [3, 4], false]);
+  });
+
+  it("an element hidden by GlobalId is switched off; the rest of its category stays", async () => {
+    const { model, calls } = fakeModel({ IFCBUILDINGELEMENTPROXY: [3, 4] });
+    const guids: Record<string, number> = { "1Rtu0old0Proxy00000001": 3, "1Rtu0old0Proxy00000002": 4 };
+    Object.assign(model, { getLocalIdsByGuids: async (ids: string[]) => ids.map((g) => guids[g] ?? null) });
+    const viewer = viewerWith({ arch: model });
+    const tone = referenceTone(resolveReferenceDisplay({ visible: true, halftone: true, hiddenElements: ["1Rtu0old0Proxy00000001", "missing0000000000000000"] }, "3d", "architecture"));
+    expect(tone.hiddenGlobalIds).toEqual(["1Rtu0old0Proxy00000001", "missing0000000000000000"]);
+    expect(sameReferenceTone(tone, tone3d("halftone"))).toBe(false);
+    await viewer.setReferenceTone("arch", tone);
+    expect(calls).toContainEqual(["setVisible", [3], false]);
+    expect(calls.some((c) => c[0] === "setVisible" && c[2] === false && (c[1] as number[] | undefined)?.includes(4))).toBe(false);
   });
 
   it("hidden hides the model object", async () => {

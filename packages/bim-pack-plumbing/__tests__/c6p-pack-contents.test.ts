@@ -60,6 +60,8 @@ describe("the Plumbing and gas add-on", () => {
         "kernel.part_type",
         "kernel.pipe_product",
         "kernel.pipe_run_check",
+        // What someone walking in with a guest link sees of its values.
+        "kernel.play_values",
         "kernel.serves_rule",
         "kernel.starter_connection_type",
         "kernel.system_label",
@@ -75,6 +77,7 @@ describe("the Plumbing and gas add-on", () => {
         "kernel.service",
         "kernel.service_branch",
         "kernel.service_line_code",
+        "kernel.service_open_end",
         "kernel.view_graphics",
         // Round 14: the riser and isometric layouts, moved out of the kernel.
         "kernel.diagram_layout",

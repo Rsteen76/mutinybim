@@ -1,6 +1,6 @@
 import { elementsOfKind, findLevelByName, type BimElement, type ElementKind, type ModelState, type Room, type Space } from "@permitzip/bim-kernel";
 import type { RuleContext, RuleDef } from "@permitzip/bim-lint";
-import { egressGridUse, evaluateEgressPhotometrics, evaluateNormalPhotometrics } from "../photometrics/calc";
+import { egressGridUse, evaluateEgressPhotometrics, evaluateNormalPhotometrics, photometricOccupancyHint } from "../photometrics/calc";
 import { evaluateExteriorSitePhotometrics } from "../photometrics/exterior";
 import { isEgressSpace } from "../photometrics/standards";
 
@@ -97,7 +97,7 @@ function stairLevelIds(model: ModelState, el: BimElement): { readonly baseId: st
 export const PHOTOMETRIC_LINT_RULES: readonly RuleDef[] = [
   {
     id: "photometrics-normal-illuminance",
-    version: 1,
+    version: 2,
     pack: "electrical",
     severity: "warning",
     title: "Space normal illuminance or LPD fails IES / ASHRAE 90.1 target",
@@ -128,10 +128,14 @@ export const PHOTOMETRIC_LINT_RULES: readonly RuleDef[] = [
           y_ft: pt ? Math.round((pt.yMm / 304.8) * 10) / 10 : 0,
           z_ft: Math.round(((summary.levelElevationMm + summary.workplaneHeightIn * 25.4) / 304.8) * 10) / 10,
         },
-        message: `${summary.name}: ${summary.failReasons.join("; ")} (avg ${summary.avgFc} fc, min ${summary.minFc} fc, LPD ${summary.lpdWPerSqFt} W/ft²).`.slice(0, 160),
+        message: summary.status === "not_checked"
+          ? `${summary.name}: Normal lighting not checked. Inferred photometry for ${summary.inferredFixtureIds.join(", ")}.`.slice(0, 160)
+          : `${summary.name}: ${summary.failReasons.join("; ")} (avg ${summary.avgFc} fc, min ${summary.minFc} fc, LPD ${summary.lpdWPerSqFt} W/ft²).`.slice(0, 160),
         fix: {
           tool: "bim_run_script",
-          hint: summary.passAvg && summary.passMin && summary.passUniformity
+          hint: summary.status === "not_checked"
+            ? "Assign matching distributions with electrical.setLuminaireIes and verify input watts."
+            : summary.passAvg && summary.passMin && summary.passUniformity
             ? "Reduce fixture wattage or count to meet ASHRAE 90.1 Space-by-Space LPD."
             : "Add luminaires, assign a higher-lumen IES profile, or adjust spacing with electrical.setLuminaireIes.",
         },
@@ -140,7 +144,7 @@ export const PHOTOMETRIC_LINT_RULES: readonly RuleDef[] = [
   },
   {
     id: "photometrics-egress-compliance",
-    version: 1,
+    version: 2,
     pack: "electrical",
     severity: "error",
     title: "Egress path fails NFPA 101 §7.9.2.1 / IBC §1008.3.5 emergency lighting criteria",
@@ -188,8 +192,8 @@ export const PHOTOMETRIC_LINT_RULES: readonly RuleDef[] = [
       const lvlId = levelIdOfSpatial(ctx.model, el);
       if (!lvlId || !litLevels.has(lvlId)) return;
       if (el.kind === "room" && coveredRoomIds(ctx.model).has(el.id)) return;
-      const occHint = el.kind === "space" ? (el.use?.useId ?? el.use?.name) : undefined;
-      if (!isEgressSpace(occHint, el.name)) return;
+      const occHint = el.kind === "space" ? photometricOccupancyHint(el) : undefined;
+      if (!isEgressSpace(occHint, el.name || el.number || el.id)) return;
 
       const res = evaluateEgressPhotometrics(ctx.model, { level: lvlId, gridSpacingFt: 2, workplaneHeightIn: 0 });
       const path = res.paths.find((p) => p.pathId === el.id);
@@ -234,7 +238,7 @@ export const PHOTOMETRIC_LINT_RULES: readonly RuleDef[] = [
       const litLevels = levelsWithLightingFixtures(ctx.model);
       if (litLevels.size === 0) return;
       const res = evaluateExteriorSitePhotometrics(ctx.model, { gridSpacingFt: 10, propertyLineSpacingFt: 10, maxPropertyLineFc: 0.5 });
-      if (res.totalExteriorLuminaires === 0 || res.passSpillLight) return;
+      if (res.totalExteriorLuminaires === 0 || res.spillViolations === 0) return;
       const worst = res.propertyLinePoints.reduce((acc, p) => (p.fc > acc.fc ? p : acc), res.propertyLinePoints[0]!);
       ctx.emit({
         rule: "electrical.site_spill_light",

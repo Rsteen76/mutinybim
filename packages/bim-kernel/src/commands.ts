@@ -19,7 +19,7 @@ export const BRANCH_APPROVALS_ON_MAIN_ONLY = "The branch approval rule is set on
 export function branchApprovalsWords(rule: BranchApprovals): string {
   return rule === "none" ? "allow unattended agent edits, deletes, merges and rebases on eligible development branches" : "ask a person to approve each agent step";
 }
-import { directTouchedIdsOf, finish, guard, recordDirectTouched, registerCommandParser, withReportingSettings, type AuthoredWrite, type ExecuteResult, type SlideLimit } from "./command-core";
+import { directEdits, finish, guard, registerCommandParser, withReportingSettings, type AuthoredWrite, type ExecuteResult, type SlideLimit } from "./command-core";
 import { executePartCommand, partCommandSchemas, type CommandContext, type PartCommand } from "./part-commands";
 import { executeViewCommand, isViewCommand, viewCommandSchemas } from "./commands/views";
 import { executeRoutingCommand, isRoutingCommand, resizeRoutedRun, routingCommandSchemas, slideRoutedBranch } from "./routing/commands";
@@ -52,6 +52,7 @@ import { executeQuestionCommand, isQuestionCommand, questionCommandSchemas } fro
 import { executeSubmittalCommand, isSubmittalCommand, submittalCommandSchemas } from "./submittals/commands";
 import { executeGraphCommand, graphCommandSchemas, isGraphCommand, publishDeterminationNote, strictProvenanceRefusal } from "./graph/commands";
 import { executeLifecycleCommand, isLifecycleCommand, lifecycleCommandSchemas } from "./lifecycle/commands";
+import { executeSaveAnalysisResult, saveAnalysisResultSchema } from "./analysis/result-record";
 import { executeRecordFindingDisposition, recordFindingDispositionSchema } from "./findings/record";
 import { ceilingCommandSchemas, executeCeilingCommand, isCeilingCommand } from "./ceilings/commands";
 import { copyToLevelsCommandSchemas, executeCopyToLevelsCommand, isCopyToLevelsCommand } from "./commands/copy-to-levels";
@@ -142,6 +143,7 @@ const editStepOptions = strictCommands([
   ...graphCommandSchemas,
   ...lifecycleCommandSchemas,
   recordFindingDispositionSchema,
+  saveAnalysisResultSchema,
   ...ceilingCommandSchemas,
   ...copyToLevelsCommandSchemas,
   ...classificationCommandSchemas,
@@ -548,7 +550,7 @@ function executeEditBatch(model: ModelState, command: EditBatchCommand, context:
 }
 
 function isPartCommand(command: Command): command is PartCommand {
-  if (isEditBatchCommand(command) || isBatchCommand(command) || isViewCommand(command) || isRoutingCommand(command) || isConnectCommand(command) || isTrimAlignCommand(command) || isPipeSizeCommand(command) || isFittingCommand(command) || isStretchCommand(command) || isOrganizationCommand(command) || isSiteCommand(command) || isPartModelCommand(command) || isLevelCommand(command) || isServiceLinkCommand(command) || isCatalogCommand(command) || isServiceBatchCommand(command) || isMountingPlaneCommand(command) || isFlexCommand(command) || isConnectIntoCommand(command) || isSheetSetCommand(command) || isDocumentStepCommand(command) || isSpatialCommand(command) || isSpaceCommand(command) || isBlockCommand(command) || isQuestionCommand(command) || isSubmittalCommand(command) || isGraphCommand(command) || isLifecycleCommand(command) || command.type === "record_finding_disposition" || isCeilingCommand(command) || isCopyToLevelsCommand(command) || isClassificationCommand(command) || isConstructionCommand(command) || isLoadPointCommand(command) || isSystemGraphicsCommand(command) || isProposeCommand(command) || !KERNEL_TYPES.has(command.type) || isArchitectureCommand(command) || isElementCommand(command)) return false;
+  if (isEditBatchCommand(command) || isBatchCommand(command) || isViewCommand(command) || isRoutingCommand(command) || isConnectCommand(command) || isTrimAlignCommand(command) || isPipeSizeCommand(command) || isFittingCommand(command) || isStretchCommand(command) || isOrganizationCommand(command) || isSiteCommand(command) || isPartModelCommand(command) || isLevelCommand(command) || isServiceLinkCommand(command) || isCatalogCommand(command) || isServiceBatchCommand(command) || isMountingPlaneCommand(command) || isFlexCommand(command) || isConnectIntoCommand(command) || isSheetSetCommand(command) || isDocumentStepCommand(command) || isSpatialCommand(command) || isSpaceCommand(command) || isBlockCommand(command) || isQuestionCommand(command) || isSubmittalCommand(command) || isGraphCommand(command) || isLifecycleCommand(command) || command.type === "record_finding_disposition" || command.type === "save_analysis_result" || isCeilingCommand(command) || isCopyToLevelsCommand(command) || isClassificationCommand(command) || isConstructionCommand(command) || isLoadPointCommand(command) || isSystemGraphicsCommand(command) || isProposeCommand(command) || !KERNEL_TYPES.has(command.type) || isArchitectureCommand(command) || isElementCommand(command)) return false;
   switch (command.type) {
     case "slide_branch":
     case "resize_run":
@@ -571,10 +573,7 @@ function withViewportWarnings(result: ExecuteResult): ExecuteResult {
   if (!result.ok) return result;
   const found = storedViewportOverhangs(result.model, result.changedIds);
   if (found.length === 0) return result;
-  const wrapped = { ...result, summary: [...(result.summary ?? []), ...found.map((o) => o.message)] };
-  const direct = directTouchedIdsOf(result);
-  if (direct) recordDirectTouched(wrapped, direct);
-  return wrapped;
+  return { ...result, summary: [...(result.summary ?? []), ...found.map((o) => o.message)] };
 }
 
 registerConnectIntoExecutor((model, command) => executeCommand(model, command));
@@ -668,7 +667,7 @@ function executeCommandInScope(model: ModelState, command: KernelCommand, contex
       ok: true as const,
       model: { ...model, settings: { ...model.settings, branchApprovals: command.approvals } },
       changedIds: [], removedIds: [], addedConnections: [], removedConnections: [],
-      readSet: {}, authored: [], intents: [],
+      readSet: {}, authored: [], intents: [], [directEdits]: [],
       summary: [`Branches now ${branchApprovalsWords(command.approvals)}`],
     }));
   }
@@ -722,6 +721,7 @@ function executeCommandInScope(model: ModelState, command: KernelCommand, contex
   if (isGraphCommand(command)) return executeGraphCommand(model, command);
   if (isLifecycleCommand(command)) return executeLifecycleCommand(model, command);
   if (command.type === "record_finding_disposition") return executeRecordFindingDisposition(model, command, context);
+  if (command.type === "save_analysis_result") return executeSaveAnalysisResult(model, command, context);
   if (isCeilingCommand(command)) return executeCeilingCommand(model, command);
   if (isCopyToLevelsCommand(command)) return executeCopyToLevelsCommand(model, command);
   if (isClassificationCommand(command)) return executeClassificationCommand(model, command);

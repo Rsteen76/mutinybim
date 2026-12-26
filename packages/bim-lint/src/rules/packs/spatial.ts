@@ -1,7 +1,8 @@
-import { DEDICATED_SPACE_RULE, clearanceFaceElevation, clearancePurpose, derivedZonesOfHost, derivedZoneTop, disciplineOfCategory, elementsOfKind, hostName, hostState, lengthText, partBaseMm, partClearances, partSweep, unitSystemOf, type BimElement, type Discipline, type PartInstance, type PlacedClearance, type PartPosition, type PartTypeDefinition } from "@permitzip/bim-kernel";
+import { DEDICATED_SPACE_RULE, clearanceFaceElevation, clearancePurpose, derivedZonesOfHost, derivedZoneTop, disciplineOfCategory, elementsOfKind, hostName, hostState, isAnalyticalStandIn, lengthText, partBaseMm, partClearances, partSweep, unitSystemOf, type BimElement, type Discipline, type PartInstance, type PlacedClearance, type PartPosition, type PartTypeDefinition } from "@permitzip/bim-kernel";
 import { sweepHasReach, sweptEnclosure } from "../../clearance-reach";
+import { openingKeepOutZones, type Opening } from "@permitzip/bim-kernel";
 import { measurePair, prismConvex, type Aabb, type Convex } from "../../geometry/convex";
-import { linkedTopAt } from "../../geometry/linked-faces";
+import { linkedClearanceMiss, linkedTopAt } from "../../geometry/linked-faces";
 import type { BodyRecord } from "../../index-state";
 import { convexHull2, sweepWitnessPieces } from "../../shapes";
 import type { LinkedElement, LinkedKind } from "../../types";
@@ -27,7 +28,7 @@ export const INCOMPLETE_TRAVEL_COVERAGE = "Incomplete clearance coverage";
 const NOT_SOLID: ReadonlySet<LinkedKind> = new Set(["space", "opening", "covering"]);
 
 /** The zone as a solid, pulled in by the tolerance on every side so touching its floor or the part's face doesn't count. */
-function zoneSolid(z: PlacedClearance, tolMm: number): { convex: Convex; box: Aabb } | null {
+function zoneSolid(z: Pick<PlacedClearance, "corners" | "bottomMm" | "topMm">, tolMm: number): { convex: Convex; box: Aabb } | null {
   const [c0, c1, , c3] = z.corners;
   const len = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(b.x - a.x, b.y - a.y);
   const lu = len(c0, c1);
@@ -48,12 +49,19 @@ function depthOf(z: PlacedClearance): number {
   return z.face === "front" || z.face === "back" ? z.max[0] - z.min[0] : z.face === "left" || z.face === "right" ? z.max[1] - z.min[1] : z.max[2] - z.min[2];
 }
 
+function obstacleName(ctx: RuleContext, body: BodyRecord): string {
+  if (body.linked) return `${body.linked.name} (linked)`;
+  return body.elementId === null ? "An unidentified obstacle" : ctx.name(body.elementId);
+}
+
 function intruders(ctx: RuleContext, part: PartInstance, box: Aabb): BodyRecord[] {
   return ctx.bodiesNear(box).filter((b) => {
-    if (b.elementId === part.id) return false;
+    if (b.elementId === part.id || b.kind === "roof") return false;
     if (b.linked) return ctx.config.include_linked && !(b.linkedKind && NOT_SOLID.has(b.linkedKind));
     if (b.elementId === null) return false;
     const el = ctx.model.elements[b.elementId];
+    // The linked wall is the physical obstacle. Its analytical copy only bounds rooms for loads.
+    if (isAnalyticalStandIn(el)) return false;
     // A run connected to this part meets it by design; a slab or room is what the zone stands on, not in it.
     return el !== undefined && el.kind !== "slab" && el.kind !== "room" && !ctx.joined(part.id, b.elementId);
   });
@@ -61,8 +69,22 @@ function intruders(ctx: RuleContext, part: PartInstance, box: Aabb): BodyRecord[
 
 /** Linked kinds that can be the same equipment as one of our parts (a consultant's copy of the panel). */
 const LINKED_EQUIPMENT: ReadonlySet<LinkedKind> = new Set(["mep", "other", "furniture"]);
-/** Linked kinds whose plan outline is their real extent: a slab or roof over the zone is in it. */
+/** A linked slab or roof can have sloping faces inside its indexed bounds. */
 const LINKED_SHEETS: ReadonlySet<LinkedKind> = new Set(["slab", "roof"]);
+
+/** Only a verified mesh miss clears a linked sheet. An overlap still measures
+ * the indexed bounds, never the penetration into a sloping face. */
+function clearanceOverlap(zone: Convex, body: BodyRecord, toleranceMm = 0) {
+  const hit = measurePair([zone], body.pieces(), 0);
+  if (hit.kind !== "overlap" || hit.depthMm <= toleranceMm) return null;
+  if (body.linkedKind && LINKED_SHEETS.has(body.linkedKind) && body.trianglesMm &&
+      linkedClearanceMiss(zone, body.box, body.trianglesMm)) return null;
+  return hit;
+}
+
+function linkedOverlapMessage(owner: string, zone: string, depth: string, other: string): string {
+  return `Linked bounds overlap ${owner}'s ${zone.toLowerCase()} by ${depth}. Verify in section. ${other}`;
+}
 
 function volume(b: Aabb): number {
   return Math.max(0, b.max.x - b.min.x) * Math.max(0, b.max.y - b.min.y) * Math.max(0, b.max.z - b.min.z);
@@ -99,6 +121,7 @@ function linkedRelation(ctx: RuleContext, body: BodyRecord, part: PartInstance):
   try {
     pieces = body.pieces();
   } catch {
+    // not skipped: with no known relation the body is tested like any other
     return null;
   }
   const ring = convexHull2(pieces.flatMap((piece) => piece.points));
@@ -186,7 +209,7 @@ function checkSweptClearance(ctx: RuleContext, part: PartInstance, def: PartType
       try {
         obstaclePieces = body.pieces();
       } catch {
-        // Keep the candidate when its solid cannot be read.
+        // not skipped: the candidate is kept and reported as unverified
       }
       if (obstaclePieces.length && measurePair([solid.convex], obstaclePieces, 0).kind !== "overlap") continue;
     }
@@ -203,7 +226,7 @@ function checkSweptClearance(ctx: RuleContext, part: PartInstance, def: PartType
         }
       }
     }
-    const other = body.linked ? `${body.linked.name} (linked)` : ctx.name(body.elementId ?? "");
+    const other = obstacleName(ctx, body);
     const motion = result.uncertified ? "uncertified travel" : "travel";
     const message = witness
       ? `Tested pose ${sweep.param} = ${Math.round(witness.value * 1e6) / 1e6} (${motion}): ${other} is ${lengthText(witness.depth, units)} into ${owner}'s ${name}`
@@ -218,22 +241,56 @@ function checkSweptClearance(ctx: RuleContext, part: PartInstance, def: PartType
   }
 }
 
+function checkOpeningZones(ctx: RuleContext, opening: Opening): void {
+  for (const zone of openingKeepOutZones(ctx.model, opening)) {
+    const solid = zoneSolid(zone, 0);
+    if (!solid) continue;
+    for (const body of ctx.bodiesNear(solid.box)) {
+      if (body.elementId === opening.id || body.elementId === opening.hostId) continue;
+      if (body.elementId && !ctx.coexists(opening.id, body.elementId)) continue;
+      if (body.linked && (!ctx.config.include_linked || (body.linkedKind && NOT_SOLID.has(body.linkedKind)))) continue;
+      const hit = clearanceOverlap(solid.convex, body, ctx.config.tolerance_in * MM_PER_IN);
+      if (!hit) continue;
+      const [a, , c] = zone.corners;
+      const obstacle = obstacleName(ctx, body);
+      const depth = lengthText(hit.depthMm, unitSystemOf(ctx.model));
+      const owner = ctx.name(opening.id);
+      ctx.emit({
+        rule: "clearance-intrusion", severity: "warning", subject: zone.id,
+        elementIds: body.elementId ? [opening.id, body.elementId] : [opening.id],
+        ...(body.linked ? { linked: [body.linked] } : {}),
+        at: { level: ctx.levelNameOf(opening), x_ft: feet((a.x + c.x) / 2), y_ft: feet((a.y + c.y) / 2), z_ft: feet(zone.bottomMm) },
+        message: clip(body.linked
+          ? linkedOverlapMessage(owner, zone.name, depth, obstacle)
+          : `${obstacle} is ${depth} into ${owner}'s ${zone.name.toLowerCase()}.`),
+      });
+    }
+  }
+}
+
 export const clearanceRules: readonly RuleDef[] = [
   {
     id: "clearance-intrusion",
-    version: 1,
+    version: 3,
     pack: "clearance",
     severity: "error",
-    title: "Something inside a part's service, combustible, economizer or NEC 110.26 working clearance",
+    title: "Something inside a part's clearance or an opening's fixed keep-out zone",
     scope: "element",
-    kinds: ["part"],
+    kinds: ["part", "opening"],
     available: (ctx) => {
+      // The edit visits its local owners and the reach index already includes distant
+      // zones. Check those directly instead of deriving every opening twice per edit.
+      if (ctx.scopedEdit) return null;
       for (const el of elementsOfKind(ctx.model.elements, "part_type", "part")) {
         if ((el.kind === "part_type" && (el.definition.clearances?.length || el.definition.positions?.length)) || (el.kind === "part" && el.clearances)) return null;
       }
-      return "No part in this model has clearance zones yet (part editor › Clearances, Properties › Clearances, or bim_set_clearances)";
+      for (const opening of elementsOfKind(ctx.model.elements, "opening")) {
+        if (openingKeepOutZones(ctx.model, opening).length) return null;
+      }
+      return "No part or opening in this model has clearance zones yet";
     },
     run: (ctx, el) => {
+      if (el.kind === "opening") return checkOpeningZones(ctx, el);
       if (el.kind !== "part" || el.planned !== undefined) return;
       const tol = ctx.config.tolerance_in * MM_PER_IN;
       const owner = ctx.name(el.id);
@@ -260,10 +317,10 @@ export const clearanceRules: readonly RuleDef[] = [
           if (reported.has(body.key)) continue;
           const relation = linkedRelation(ctx, body, el);
           if (relation === "same") continue;
-          const m = measurePair([solid.convex], body.pieces(), 0);
-          if (m.kind !== "overlap") continue;
+          const m = clearanceOverlap(solid.convex, body);
+          if (!m) continue;
           reported.add(body.key);
-          const other = body.linked ? `${body.linked.name} (linked)` : ctx.name(body.elementId ?? "");
+          const other = obstacleName(ctx, body);
           const hard = clearancePurpose(zone.purpose)?.severity === "error" && relation !== "surrounds";
           const cx = (zone.corners[0].x + zone.corners[2].x) / 2;
           const cy = (zone.corners[0].y + zone.corners[2].y) / 2;
@@ -273,9 +330,12 @@ export const clearanceRules: readonly RuleDef[] = [
             elementIds: body.elementId ? [el.id, body.elementId] : [el.id],
             ...(body.linked ? { linked: [body.linked] } : {}),
             at: { level: ctx.levelNameOf(el), x_ft: feet(cx), y_ft: feet(cy), z_ft: feet(zone.bottomMm) },
-            message: clip(`${relation === "surrounds" ? SURROUNDS_NOTE : ""}${other} is ${lengthText(m.depthMm, units)} into ${owner}'s ${zone.name.toLowerCase()} (${lengthText(depthOf(zone), units)} ${zone.face})`),
+            // The mesh check can reject an overlap, but m still measures the indexed bounds.
+            message: body.linked
+              ? clip((relation === "surrounds" ? SURROUNDS_NOTE : "") + linkedOverlapMessage(owner, zone.name, lengthText(m.depthMm, units), other))
+              : clip(`${other} is ${lengthText(m.depthMm, units)} into ${owner}'s ${zone.name.toLowerCase()} (${lengthText(depthOf(zone), units)} ${zone.face})`),
             fix: body.linked
-              ? { tool: "bim_move_elements", hint: clip(`move ${owner} so its ${zone.name.toLowerCase()} is clear of ${other}`, 120) }
+              ? { tool: "bim_move_elements", hint: clip(`Check the actual surface in section before moving ${owner} to clear ${other}`, 120) }
               : { tool: "bim_move_elements", hint: clip(`move ${other} out of ${owner}'s ${zone.name.toLowerCase()}, or move ${owner}`, 120) },
           });
         }
@@ -316,7 +376,7 @@ export const clearanceRules: readonly RuleDef[] = [
           const m = measurePair([solid.convex], body.pieces(), 0);
           if (m.kind !== "overlap") continue;
           reported.add(body.key);
-          const other = body.linked ? `${body.linked.name} (linked)` : ctx.name(body.elementId ?? "");
+          const other = obstacleName(ctx, body);
           const depth = lengthText(depthOf(zone), units);
           const space = zone.fromFloor ? `dedicated space for ${owner}` : `dedicated space above ${owner}`;
           const reach =

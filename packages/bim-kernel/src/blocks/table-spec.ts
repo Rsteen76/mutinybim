@@ -48,6 +48,19 @@ export interface LoadAssumptionsTableSpec {
   readonly scope: AirTableScope;
 }
 
+/** The parts of a load calculation report, in the order they are printed. */
+export const LOAD_REPORT_SECTIONS = ["summary", "rooms", "assumptions"] as const;
+export type LoadReportSection = (typeof LOAD_REPORT_SECTIONS)[number];
+
+/** One part of the load calculation report. A long room list goes on over several blocks, each with the next `page`. */
+export interface LoadReportTableSpec {
+  readonly kind: "mech.load_report_table";
+  readonly scope: AirTableScope;
+  readonly section: LoadReportSection;
+  /** Which page of the section, from 1 (absent: the first). */
+  readonly page?: number;
+}
+
 /** The gas schedule's spec: stored on a field block whether or not Plumbing and gas is loaded, so the kernel owns its shape. */
 export type GasTableScope = { readonly kind: "model" } | { readonly kind: "level"; readonly levelId: ElementId } | { readonly kind: "zone"; readonly zoneId: ElementId };
 
@@ -128,6 +141,7 @@ export type BlockTableSpec =
   | PsychrometricCoilTableSpec
   | BuildingEnvelopeTableSpec
   | LoadAssumptionsTableSpec
+  | LoadReportTableSpec
   | GasTableSpec
   | KeynotesTableSpec
   | LegendTableSpec
@@ -140,13 +154,22 @@ export const GAS_TABLE_ZONE_REFUSAL = "A gas schedule lists the whole model or o
 const id = z.string().min(1).max(ELEMENT_ID_MAX_LENGTH);
 const scope = z.discriminatedUnion("kind", [z.object({ kind: z.literal("model") }).strict(), z.object({ kind: z.literal("level"), levelId: id }).strict(), z.object({ kind: z.literal("zone"), zoneId: id }).strict()]);
 
+/** One row, whether supplied in a full table or edited by key. */
+export const keynoteEntrySchema = z
+  .object({
+    key: z.string().trim().min(1).max(24),
+    text: z.string().trim().min(1).max(1000),
+    group: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
+
 /** A table as commands take it and undo restores it (ids as plain strings). */
 const keynoteTable = z
   .object({
     id: z.string().trim().min(1).max(200),
     revision: z.number().int().min(1),
     name: z.string().trim().min(1).max(200),
-    keynotes: z.array(z.object({ key: z.string().trim().min(1).max(24), text: z.string().trim().min(1).max(1000), group: z.string().trim().min(1).max(120).optional() }).strict()).max(5000),
+    keynotes: z.array(keynoteEntrySchema).max(5000),
   })
   .strict();
 
@@ -161,7 +184,7 @@ const scopedTableKind = z.enum([
 ]);
 
 /** Every computed table kind a field block may hold. */
-export const blockTableKindSchema = z.enum([...scopedTableKind.options, "keynotes", "legend", "spec_sheet"]);
+export const blockTableKindSchema = z.enum([...scopedTableKind.options, "mech.load_report_table", "keynotes", "legend", "spec_sheet"]);
 
 const specSheetSectionSchema = z
   .object({
@@ -186,12 +209,22 @@ export const specSheetTableInputSchema = z
 
 export const blockTableInputSchema = z.union([
   z.object({ kind: scopedTableKind, scope }).strict(),
+  /** One part of the load calculation report. */
+  z
+    .object({
+      kind: z.literal("mech.load_report_table"),
+      scope,
+      section: z.enum(LOAD_REPORT_SECTIONS),
+      page: z.number().int().min(1).max(200).optional(),
+    })
+    .strict(),
   /** A sheet's keynote list: the keynotes on its placed views, worded by the keynote table it was given (copied). */
   z
     .object({
       kind: z.literal("keynotes"),
       sheetId: id,
       table: keynoteTable,
+      keyScope: z.enum(["visible", "visible_defined", "all_defined"]).optional(),
       keyBadge: keynoteBadgeShapeSchema.optional(),
       showGroups: z.boolean().optional(),
       showColumnHeaders: z.boolean().optional(),
@@ -234,6 +267,7 @@ export function blockTableSpec(input: BlockTableInput): BlockTableSpec {
       kind: "keynotes",
       sheetId: asElementId(input.sheetId),
       table: input.table,
+      ...(input.keyScope !== undefined ? { keyScope: input.keyScope } : {}),
       ...(input.keyBadge !== undefined ? { keyBadge: input.keyBadge } : {}),
       ...(input.showGroups !== undefined ? { showGroups: input.showGroups } : {}),
       ...(input.showColumnHeaders !== undefined ? { showColumnHeaders: input.showColumnHeaders } : {}),
@@ -293,6 +327,8 @@ export function blockTableSpec(input: BlockTableInput): BlockTableSpec {
       return { kind: "mech.building_envelope_table", scope: typed };
     case "mech.load_assumptions_table":
       return { kind: "mech.load_assumptions_table", scope: typed };
+    case "mech.load_report_table":
+      return { kind: "mech.load_report_table", scope: typed, section: input.section, ...(input.page !== undefined ? { page: input.page } : {}) };
     case "gas":
       return { kind: "gas", scope: typed };
   }

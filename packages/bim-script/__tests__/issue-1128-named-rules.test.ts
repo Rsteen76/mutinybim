@@ -232,7 +232,7 @@ describe("onlyRules: run the named rules and no others", () => {
     const script = defineScript({
       kind: "layout", parameters: {}, reads: READS,
       run(ctx) {
-        // Turning off a rule that cites a code clause needs a reason (#1128 licensed review).
+        // Turning off a rule that cites a code clause needs a reason (#1128).
         checks.configureRules(ctx, { rules: { "trap-arm-length": { enabled: false, note: "Variance from the plumbing official" } } });
         checks.clashes(ctx, { onlyRules: ["trap-arm-length"], scope: "all" });
       },
@@ -318,6 +318,19 @@ describe("the venting limits a script sets are the limits the rules read", () =>
     await expect(run(["service_catalog"])).rejects.toThrow(/run_segment/);
     const { output } = await run(network, [catalogElementId("plumbing_settings", "Project")]);
     expect(report<number>(output, "count")).toBe(0);
+  });
+
+  it.each(["vent-roof-terminal", "air-admittance-valve-check"])("requires roof geometry for %s even with a complete pipe network", async (rule) => {
+    const model = await longTrapArmModel();
+    const run = (kinds: string[]) => exec(model, defineScript({
+      kind: "check", parameters: {}, reads: { levels: true, kinds },
+      run(ctx) {
+        ctx.report("total", checks.clashReport(ctx, { onlyRules: [rule], scope: "all" }).total);
+      },
+    }));
+    await expect(run(READS.kinds)).rejects.toThrow(/architecture[.]roof.*reads.kinds/);
+    const { output } = await run([...READS.kinds, "architecture.roof"]);
+    expect(report<number>(output, "total")).toBe(0);
   });
 
   it.each(["read", "edit"])("refuses to %s project limits omitted by a partial script", async (action) => {

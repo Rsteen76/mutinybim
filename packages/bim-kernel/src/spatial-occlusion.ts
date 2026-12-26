@@ -1,11 +1,13 @@
+import { isReadonlyArray } from "./is-readonly-array";
 import { relativeLuminance } from "./materials/luminance";
+import { isOpenToStructure } from "./ceilings/read";
 import type { Ceiling } from "./ceilings/types";
 import { elementTypeOf } from "./elements/types";
 import { findLevelByName } from "./levels";
 import { parseHexColor, resolveElementMaterial, type MaterialDef } from "./materials";
 import { registerRevisionCarry } from "./revision-carry";
 import { elementsOfKind } from "./store";
-import { openingSillMm } from "./hosting/rows";
+import { openingSillMm, PLAIN_OPENING_TYPES } from "./hosting/rows";
 import type { BimElement, Column, Level, ModelState, Opening, Slab, Vec2, Wall } from "./types";
 
 /**
@@ -168,7 +170,13 @@ export function isGlazingMaterial(mat: MaterialDef | null | undefined): boolean 
   if (!mat) return false;
   if (mat.category === "glazing" || mat.pattern === "glass") return true;
   if (typeof mat.opacity === "number" && mat.opacity < 0.88) return true;
-  return /\b(glass|glazing|storefront|curtain)\b/i.test(`${mat.id} ${mat.name}`);
+  // A display colour's name says nothing of what the surface is ("Glass wool board").
+  return !mat.displayColorOnly && /\b(glass|glazing|storefront|curtain)\b/i.test(`${mat.id} ${mat.name}`);
+}
+
+/** Whether a material says how its surface reflects light: not when its colour is for display only and no `reflectance` is stated. */
+export function materialStatesSurface(mat: MaterialDef | null | undefined): mat is MaterialDef {
+  return !!mat && (mat.displayColorOnly !== true || mat.reflectance !== undefined);
 }
 
 /**
@@ -182,6 +190,7 @@ export function materialVisibleTransmittance(mat: MaterialDef | null | undefined
     return Math.max(0, Math.min(1, Number(mat.visibleTransmittance.toFixed(3))));
   }
   if (!isGlazingMaterial(mat)) return 0;
+  if (mat.displayColorOnly && typeof mat.opacity === "number") return Math.max(0, Math.min(1, Number((1 - mat.opacity).toFixed(3))));
   const idLower = `${mat.id} ${mat.name}`.toLowerCase();
   if (/low[-_\s]?e|curtain/.test(idLower)) return 0.68;
   if (/frost|translucent|etched|spandrel/.test(idLower)) return 0.42;
@@ -203,6 +212,7 @@ export function materialDiffuseReflectance(mat: MaterialDef | null | undefined, 
     return Math.max(0.04, Math.min(0.92, Number(mat.reflectance.toFixed(3))));
   }
   if (isGlazingMaterial(mat)) return 0.1;
+  if (!materialStatesSurface(mat)) return fallback;
   const base = hexColorToLrv(mat.color, fallback);
   const metalFactor = typeof mat.metalness === "number" ? 1 - 0.25 * Math.max(0, Math.min(1, mat.metalness)) : 1;
   return Math.max(0.04, Math.min(0.92, Number((base * metalFactor).toFixed(3))));
@@ -342,7 +352,7 @@ function buildGrid2D<T>(
   const width = maxCx - minCx + 1;
   const height = maxCy - minCy + 1;
   if (width > 0 && height > 0 && width * height <= MAX_DENSE_CELLS) {
-    const dense: (T[] | undefined)[] = new Array(width * height);
+    const dense = new Array<T[] | undefined>(width * height);
     for (let i = 0; i < items.length; i++) {
       const it = items[i]!;
       const cx0 = cellCoord(minXOf(it));
@@ -465,7 +475,7 @@ function wallVisibleTransmittance(model: Pick<ModelState, "elements">, wall: Wal
 
 function openingVisibleTransmittance(model: Pick<ModelState, "elements">, opening: Opening): number {
   const t = String(opening.openingType).toLowerCase();
-  if (t === "cased_opening" || t === "opening") return 1.0;
+  if (PLAIN_OPENING_TYPES.includes(t)) return 1.0;
   if (t === "window" || t === "skylight") {
     const mat = resolveElementMaterial(model, opening);
     const mt = materialVisibleTransmittance(mat);
@@ -689,7 +699,7 @@ function buildSpatialOcclusionIndex(model: Pick<ModelState, "elements">): Spatia
     slabs.push({ id: slab.id, zBottom, zTop, minX, maxX, minY, maxY, outline: slab.outline, holes });
   }
   for (const ceil of elementsOfKind(elements, "ceiling") as Iterable<Ceiling>) {
-    if (ceil.outline.length < 3 || ceil.role === "open_to_structure" || ceil.form === "open_to_structure") continue;
+    if (ceil.outline.length < 3 || isOpenToStructure(ceil)) continue;
     const baseZ = levels.get(ceil.levelId) ?? 0;
     const zBottom = baseZ + ceil.heightMm;
     const zTop = zBottom + 40;
@@ -727,7 +737,7 @@ function buildSpatialOcclusionIndex(model: Pick<ModelState, "elements">): Spatia
       baseOffsetMm?: number;
       slope?: { directionDeg: number; rise: number };
     };
-    if (typeof raw.kind !== "string" || !raw.kind.endsWith(".roof") || !Array.isArray(raw.outline) || raw.outline.length < 3) continue;
+    if (typeof raw.kind !== "string" || !raw.kind.endsWith(".roof") || !isReadonlyArray(raw.outline) || raw.outline.length < 3) continue;
     const baseZ = (raw.levelId ? levels.get(raw.levelId) : undefined) ?? resolveElementBaseZ(el, levels, sortedLevels);
     const zBase = baseZ + (typeof raw.baseOffsetMm === "number" ? raw.baseOffsetMm : 0);
     const thick = typeof raw.thicknessMm === "number" && raw.thicknessMm > 10 ? raw.thicknessMm : 200;

@@ -37,14 +37,17 @@ import { asRevision, branchModelId, buildSheetScene, buildSheetSceneFor, definit
 import { createDemoModel, createPlacedDemoModel } from "@permitzip/bim-pack-mechanical/seed";
 import { captureSnapshot, issueFromSnapshot, renderSheetPdf } from "@permitzip/bim-sheets";
 import { InMemoryBranchHost, kernelScheduleEvaluator, type SyncHub } from "@permitzip/bim-sync";
+import { readRequestBody } from "./request-body";
 import { LocalMerges, proposeLocalBranch } from "./local-merges";
 import { seedShowcaseCopies } from "./showcase-copies";
+import { seedShowcaseMergedParent } from "./showcase-merged-parent";
 import { seedShowcaseHistory } from "./showcase-history";
 import { DevProposalQueue, seedShowcaseProposals, type EnqueueProposalInput } from "./showcase-proposals";
 import { installFirstPartyAddOns } from "@permitzip/bim-first-party";
 import { createShowcaseDemoModel, SHOWCASE_PROPOSED_BRANCH } from "@permitzip/bim-first-party/seed";
 import { installOptInPacks } from "@permitzip/bim-editor/contracts/building-model/installed-packs";
 import { loadLocalOptInAddOns } from "../../bim-mcp/src/local/opt-in";
+import { starterModel } from "../../bim-mcp/src/local/starter-model";
 import { AnalyticalDesignDaySolver, compileModelToEpJson, extractThermalEnvelopeAndAssumptions, HttpThermalSolver, validateEpJsonDocument } from "../../bim-pack-thermal/src";
 import { buildSampleMarketGas } from "../../bim-kernel/__tests__/fixtures/sample-market-gas";
 import { createEditorDemo, type EditorDemo } from "../../bim-editor/demo/server";
@@ -55,7 +58,7 @@ import { createMechanicalDetailsDemoModel } from "./mechanical-details-demo";
 import type { LocalFirmParts } from "./firm-parts";
 import type { localDrawingSets } from "./drawing-sets";
 import { createLocalLibraryHandler } from "./local-library";
-import { createLocalSiteContextHandler } from "./local-site-context";
+import { createLocalSiteContextHandler } from "./site-context";
 
 // The kernel carries no trade: gas, plumbing and air systems are first-party add-ons, installed before any model is built.
 installFirstPartyAddOns();
@@ -133,13 +136,19 @@ const startingModel =
                   ? enlargedPlansDemoModel()
                   : process.env.BIM_DEV_MODEL === "firm-parts-a" || process.env.BIM_DEV_MODEL === "firm-parts-b"
                     ? firmPartsDemo(process.env.BIM_DEV_MODEL)
-                    : createDemoModel("f-a-demo");
+                    : process.env.BIM_DEV_MODEL === "blank"
+                      ? starterModel("blank-demo")
+                      : createDemoModel("f-a-demo");
 // Main plus branches, versions and copies, all in memory (bim-sync's in-memory branch host).
 const localMerges = process.env.BIM_DEV_AUTHORITY_URL ? null : new LocalMerges(startingModel.modelId);
+/** The model's mesh files on this computer (`mesh-files.ts`), once the editor is served. */
+let meshFiles: import("./mesh-files").LocalMeshFiles | null = null;
 const models = await InMemoryBranchHost.start(startingModel, { schedules: kernelScheduleEvaluator() }, localMerges);
 // The Showcase Campus opens with working copies (a private MEP option, a contractor coordination copy, an owner review copy).
 if (process.env.BIM_DEV_MODEL === "showcase" && process.env.BIM_DEV_SHOWCASE_COPIES !== "0") {
   const copies = await seedShowcaseCopies(models);
+  // G-708 step 11: an open branch whose parent already merged into Main.
+  await seedShowcaseMergedParent(models);
   if (localMerges && process.env.BIM_DEV_SHOWCASE_HISTORY !== "0") {
     await seedShowcaseHistory(models);
     // Showcase G-709: one seeded branch waits for merge approval, so the Branch menu shows its badge.
@@ -293,19 +302,12 @@ async function serveFirmParts(req: IncomingMessage, res: ServerResponse, url: UR
   if (req.method !== "POST") return json(405, { error: "Use GET to list parts or POST to publish." });
   if (req.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") return json(415, { error: "The publish request must be JSON." });
 
-  const chunks: Buffer[] = [];
-  let length = 0;
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    length += chunk.length;
-    if (length > 8 * 1024 * 1024) {
-      req.resume();
-      return json(413, { error: "The part definition exceeds the 8 MiB local catalog limit." });
-    }
-    chunks.push(chunk);
-  }
+  const bytes = await readRequestBody(req, 8 * 1024 * 1024);
+  if (bytes === "too large") return json(413, { error: "The part definition exceeds the 8 MiB local catalog limit." });
+  if (bytes === "invalid") return json(400, { error: "The publish request could not be read as JSON." });
   let request: unknown;
   try {
-    request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    request = JSON.parse(bytes.toString("utf8"));
   } catch {
     return json(400, { error: "The publish request could not be read as JSON." });
   }
@@ -354,19 +356,16 @@ async function handle(req: IncomingMessage, res: ServerResponse, clientJs: () =>
     req.pipe(forward);
     return;
   }
+  if (meshFiles && (await meshFiles.handle(req, res, url))) return;
   if (req.method === "GET" && url.pathname === "/demo-config.json") return demoConfig(res, url, firmParts, drawingSets !== null, linkedModels !== null);
   if (localMerges && url.pathname === "/api/dev/merges" && req.method === "POST") {
     const answer = (status: number, data: unknown) => send(res, status, "application/json", JSON.stringify(data));
     if (req.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") return answer(415, { error: "Use JSON to review a merge." });
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 16 * 1024 * 1024) return answer(413, { error: "The proposal exceeds the local review limit." });
-      chunks.push(chunk);
-    }
+    const bytes = await readRequestBody(req, 16 * 1024 * 1024);
+    if (bytes === "too large") return answer(413, { error: "The proposal exceeds the local review limit." });
+    if (bytes === "invalid") return answer(400, { error: "Could not read the merge request." });
     try {
-      return answer(200, localMerges.handle(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
+      return answer(200, localMerges.handle(JSON.parse(bytes.toString("utf8"))));
     } catch (err) {
       return answer(400, { error: err instanceof Error ? err.message.slice(0, 350) : "Could not review this merge." });
     }
@@ -443,10 +442,10 @@ async function handle(req: IncomingMessage, res: ServerResponse, clientJs: () =>
     return send(res, 200, "application/json", JSON.stringify({ proposals }));
   }
   if (url.pathname === "/api/dev/proposals" && req.method === "POST") {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const bytes = await readRequestBody(req);
+    if (!Buffer.isBuffer(bytes)) return send(res, 400, "application/json", JSON.stringify({ error: "Invalid JSON body." }));
     try {
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<EnqueueProposalInput>;
+      const body = JSON.parse(bytes.toString("utf8")) as Partial<EnqueueProposalInput>;
       if (!body.title || !body.agent || !Array.isArray(body.commands) || body.commands.length === 0) {
         return send(res, 400, "application/json", JSON.stringify({ error: "Provide title, agent, and at least one command." }));
       }
@@ -474,36 +473,30 @@ async function handle(req: IncomingMessage, res: ServerResponse, clientJs: () =>
       return send(res, 400, "application/json", JSON.stringify({ error: "Invalid proposal id." }));
     }
     const action = proposalAction[2]!;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const bytes = await readRequestBody(req);
+    if (!Buffer.isBuffer(bytes)) return send(res, 400, "application/json", JSON.stringify({ error: "Invalid JSON body." }));
     let body: Record<string, unknown> = {};
-    if (chunks.length > 0) {
+    if (bytes.length > 0) {
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        body = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
       } catch {
         return send(res, 400, "application/json", JSON.stringify({ error: "Invalid JSON body." }));
       }
     }
-    if (action === "approve") {
-      const result = await proposalQueue.approve(id, typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "Reviewer");
-      return send(res, result.ok ? 200 : 409, "application/json", JSON.stringify(result));
+    if (!body || typeof body.reviewVersion !== "string" || !body.reviewVersion) {
+      return send(res, 409, "application/json", JSON.stringify({ ok: false, message: "Reload the review queue to get the current proposal version." }));
     }
-    if (action === "rebase") {
-      const overrides = Array.isArray(body.overrideDeterminationIds)
-        ? body.overrideDeterminationIds.filter((v): v is string => typeof v === "string" && v.length > 0)
-        : undefined;
-      const result = await proposalQueue.rebase(id, { ...(overrides ? { overrideDeterminationIds: overrides } : {}) });
-      return send(res, result.ok ? 200 : 409, "application/json", JSON.stringify(result));
-    }
-    if (action === "return") {
-      const result = await proposalQueue.returnForChanges(
-        id,
-        typeof body.note === "string" ? body.note : "",
-        typeof body.elementId === "string" ? body.elementId : undefined,
-      );
-      return send(res, result.ok ? 200 : 400, "application/json", JSON.stringify(result));
-    }
-    const result = await proposalQueue.decline(id);
+    const result = await proposalQueue.decide(id, body.reviewVersion,
+      action === "approve" ? { action, actor: typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "Reviewer" }
+      : action === "rebase" ? {
+        action, ...(Array.isArray(body.overrideDeterminationIds)
+          ? { overrideDeterminationIds: body.overrideDeterminationIds.filter((v): v is string => typeof v === "string" && v.length > 0) } : {}),
+      }
+      : action === "return" ? {
+        action, note: typeof body.note === "string" ? body.note : "",
+        ...(typeof body.elementId === "string" ? { elementId: body.elementId } : {}),
+      }
+      : { action: "decline" });
     return send(res, result.ok ? 200 : 409, "application/json", JSON.stringify(result));
   }
   if (req.method === "POST" && url.pathname === "/api/thermal/run") {
@@ -526,7 +519,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, clientJs: () =>
           if (info.energyPlusAvailable) remoteUrl = "http://127.0.0.1:8090";
         }
       } catch {
-        // No local thermal worker running on :8090 — fall back to built-in ASHRAE design-day reference.
+        // No local thermal worker running on :8090 — fall back to built-in quick estimate.
       }
     }
     if (remoteUrl) {
@@ -537,7 +530,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, clientJs: () =>
 
     const refSolver = new AnalyticalDesignDaySolver();
     const solved = await refSolver.solve({ model: head });
-    return send(res, 200, "application/json", JSON.stringify({ ok: solved.status === "succeeded", mode: "ashrae_design_day_reference", result: solved, counts: compiled.counts, note: "Native EnergyPlus binary not found on host; set THERMAL_WORKER_URL=http://127.0.0.1:8090 (services/thermal-worker) for native EnergyPlus 26.1.0 execution." }));
+    return send(res, 200, "application/json", JSON.stringify({ ok: solved.status === "succeeded", mode: "ashrae_design_day_reference", result: solved, counts: compiled.counts, note: "This is the built-in quick estimate, not EnergyPlus. Native EnergyPlus binary not found on host; set THERMAL_WORKER_URL=http://127.0.0.1:8090 (services/thermal-worker) for native EnergyPlus 26.1.0 execution." }));
   }
   if (req.method === "GET" && url.pathname === "/api/thermal/epjson") {
     const targetModelId = url.searchParams.get("model") ?? mainModelId;
@@ -693,6 +686,8 @@ async function main() {
   // A folder that can't be set up turns linking off (the store logs why); the rest of the demo runs.
   const linkedModels = linkedStore && await linkedStore.available() ? linkedStore.handler() : null;
   if (linkedModels) console.log(`[bim-devserver] linked IFC files are kept in ${linkedDir} (unlinking keeps them and nothing there is deleted automatically; delete the folder to free the space)`);
+  // Mesh files (an imported object's exact shape) beside the linked files, served to the editor by digest.
+  meshFiles = editor && !externalAuthority ? (await import("./mesh-files")).localMeshFiles(linkedDir) : null;
   // Propose changes from a linked file: read it, then land what converts on a new branch of Main (as the model server does).
   const proposeChanges = linkedStore && linkedModels
     ? new (await import("./local-proposals")).LocalProposals({
@@ -707,11 +702,12 @@ async function main() {
           if (!served) throw new Error(`branch ${id} isn't served`);
           return served.sequencer;
         },
+        ...(meshFiles ? { meshFiles } : {}),
       }),
     }).handler()
     : null;
   const server = createServer((req, res) => {
-    handle(req, res, clientJs, css, firmParts, drawingSets, linkedModels, proposeChanges).catch((err) => {
+    handle(req, res, clientJs, css, firmParts, drawingSets, linkedModels, proposeChanges).catch((err: unknown) => {
       console.error("[bim-devserver] request failed", { path: req.url?.split("?")[0], err });
       send(res, 500, "text/plain", "Server error: see devserver log");
     });

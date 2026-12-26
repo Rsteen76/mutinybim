@@ -14,6 +14,7 @@ import {
   frameForViewport,
   isKind,
   planCommit,
+  withUpgradePolicy,
   type CropBox3d,
   type ModelState,
   type Primitive,
@@ -22,7 +23,7 @@ import {
 import { createDemoModel } from "@permitzip/bim-pack-mechanical/seed";
 import { cameraProjector, clipPolygon3, clipSegment3, projectSolidInBox } from "../src/drawing/view3d-drawing";
 import { elementSolid } from "../src/drawing/solids";
-import { FaceIndex, cellFor, splitHidden } from "../src/drawing/projection";
+import { FaceIndex, splitHidden } from "../src/drawing/projection";
 import { boxKeepPlanes } from "../src/view3d";
 
 type RawCommand = { readonly type: string } & Record<string, unknown>;
@@ -102,9 +103,7 @@ describe("hidden lines from a 3D camera take the shortcuts only where they are e
       .map((sol) => projectSolidInBox(sol, cameraProjector(sw), planes));
     const faces = projected.flatMap((x) => x.faces);
     expect(faces.length).toBeGreaterThan(10);
-    const us = faces.flatMap((f) => f.poly.map((q) => q.u));
-    const vs = faces.flatMap((f) => f.poly.map((q) => q.v));
-    const index = new FaceIndex(cellFor(Math.min(...us), Math.min(...vs), Math.max(...us), Math.max(...vs)));
+    const index = new FaceIndex();
     for (const f of faces) index.add(f);
     let back = 0;
     let front = 0;
@@ -126,6 +125,24 @@ describe("hidden lines from a 3D camera take the shortcuts only where they are e
 });
 
 describe("3D views on sheets", () => {
+  test("the saved view prints its own framing in ink and respects an explicit category override", () => {
+    // Clip below the demo duct so every projected edge belongs to the beam.
+    const beam = withUpgradePolicy(() => true, () => commit(base(), { type: "create_element", elementId: "test-beam", kind: "beam", levelId: "lvl-1",
+      classId: "struct.beam_steel", size: { widthMm: 200, depthMm: 400 }, baseOffsetMm: 1200,
+      placement: { kind: "line", start: { x: 1000, y: 0 }, end: { x: 5000, y: 0 } } }));
+    const saved = place(beam, { type: "create_3d_view", viewId: "v-3d", name: "Framing", camera: TOP,
+      cropBox: box({ x: 0, y: -1000, z: 0 }, { x: 6000, y: 1000, z: 1600 }) });
+    const tones = (props: object) => {
+      const model = withUpgradePolicy(() => true, () => commit(saved, { type: "set_view_properties", viewId: "v-3d", props }));
+      return new Set(viewLines(model).map(line => line.tone ?? "ink"));
+    };
+    expect(new Set(viewLines(saved).map(line => line.tone))).toEqual(new Set(["halftone"]));
+    expect(tones({ discipline: "structure" })).toEqual(new Set(["ink"]));
+    expect(tones({ discipline: "mechanical" })).toEqual(new Set(["halftone"]));
+    expect(tones({ discipline: "structure", categoryOverrides: { structure: { halftone: true } } })).toEqual(new Set(["halftone"]));
+    expect(tones({ discipline: "mechanical", categoryOverrides: { structure: { halftone: false } } })).toEqual(new Set(["ink"]));
+  });
+
   test("the box's heights crop on the sheet: a box below the duct prints nothing of it", () => {
     const around = place(base(), { type: "create_3d_view", viewId: "v-3d", name: "Trunk", camera: TOP, cropBox: box({ x: -5 * FT, y: -5 * FT, z: 0 }, { x: 45 * FT, y: 5 * FT, z: 14 * FT }) });
     expect(viewLines(around).length).toBeGreaterThan(0);

@@ -14,6 +14,7 @@ import { isUprightTop, serviceBranchesFrom, serviceContinuesFrom } from "./servi
 import { draftElements, elementsOfKind } from "../store";
 import { asElementId, type BimElement, type ElementId, type Level, type ModelState, type Partition, type Vec2 } from "../types";
 import {
+  add3,
   angleBetween,
   connectorRunFit,
   connectorSize,
@@ -24,6 +25,7 @@ import {
   isPlumbLeg,
   isVertical,
   len3,
+  linkAt,
   linksOf,
   p3,
   partConnector,
@@ -31,12 +33,13 @@ import {
   round3,
   segmentAxis,
   sub3,
+  unit3,
   withLink,
 } from "./geometry";
-import { elbowTakeoffMm, portWidthAxis, segmentWidthAxis, straightPiece, takeoffDepth } from "./fittings/geometry";
+import { RISER_DEFAULT_WIDTH_AXIS, elbowTakeoffMm, portWidthAxis, segmentWidthAxis, straightPiece, takeoffDepth, transitionShape, transitionShiftVector, widthAxisFor } from "./fittings/geometry";
 import { domainHasFamilies, fittingFamilies, fittingFamily, resolveFitting, slotFor, systemDefault, type FittingFamily } from "./fittings/library";
 import { hasSides, onItsSide, planDuctFrames } from "./orientation";
-import { RunPropagator, linkAt } from "./propagate";
+import { RunPropagator, settleTransitionShifts, settledShiftWords } from "./propagate";
 import { branchFitMessage, branchFitsTrunk, riserBranchFitTarget, systemRules, connectorDomainOf, domainWord, fittingLabel, profileSizeIssue, sameSize, sizeFitsDomain, sizeLabel, transitionReason } from "./rules";
 import { PIPE_TURN_TOLERANCE_DEG, partLabelOf, routingIssues, runLabel, type RunIssue } from "./validate";
 import { pitchNodes } from "./pipe/commands";
@@ -45,10 +48,10 @@ import { pipeBranchForAngle } from "./pipe/families";
 import { branchOrientation, isPitchedOrLevel, isPumpedEndpoint, isPumpedSegment, slopeMeets, turnOrientation } from "./pipe/gravity";
 import { resolveSegmentFlowSign } from "./flow-direction";
 import { shortestStraightMm } from "./pipe/geometry";
-import { FITTING_SLOTS, ROUTING_PROFILE_FEATURE, RUN_DOMAINS, runSizeSchema, type FittingSlot, type MepSystem, type PortRef, type RunFitting, type RunPoint, type RunPort, type RunSegment, type RunSize } from "./types";
+import { FITTING_SLOTS, ROUTING_PROFILE_FEATURE, RUN_DOMAINS, runSizeSchema, type FittingSlot, type MepSystem, type PortRef, type RunDomain, type RunFitting, type RunPoint, type RunPort, type RunSegment, type RunSize } from "./types";
 import { runInsulationSchema, insulationIssue, type RunInsulation } from "./run-insulation";
 import { branchStation, straightVerticalJoin } from "./route-alignment";
-import { heightIfLeftOut, withRouteHeight } from "./route-height";
+import { allowsTurnAtStart, heightIfLeftOut, withRouteHeight } from "./route-height";
 import { systemKindLabel } from "./system-label";
 import { refitTouched } from "./fitting-follow";
 import { lastResortFittingWords } from "./last-resort";
@@ -62,7 +65,7 @@ import { withOppositeBranch } from "./hosted-double-commands";
 import { chooseFitting } from "./follow-core";
 import { activePackSet } from "../packs/scope";
 import { branchLabelOnFace, FITTING_FAMILY_POINT, packFittingFamilyRow, type FittingFamilyRow } from "../registry/fitting-family-point";
-import { anyAngleTurnLimit, ductLegPlanIssue, elbowTurnFor, joinedFramesDeg } from "./route-angles";
+import { arbitraryPipeHeadings, anyAngleTurnLimit, ductLegPlanIssue, elbowTurnFor, joinedFramesDeg } from "./route-angles";
 import { workingAngleOf } from "../work-frame";
 import { isSlopeAt, pipeTurnAngles, runSlopeAngles, turnAnglesWords } from "./pipe/turn-angles";
 import { floorForPiece, floorsBetween, frameShiftMm, heightFrameOf, leavesStorey, levelsByHeight, partitionOnFloor, portInfoIn } from "./levels-across";
@@ -475,6 +478,7 @@ function routeNodes(b: RouteBuilder, start: Anchor | null, end: Anchor | null, t
       return [P];
     }
     if (isVertical(a.outward)) {
+      if (a === start && Math.abs(P.z - elev) <= tol && allowsTurnAtStart(b.model, cmd)) return [P];
       if (Math.abs(P.z - elev) <= tol || Math.sign(elev - P.z) !== Math.sign(a.outward.z)) {
         const down = a.outward.z < 0;
         const depth = turnDepth(a);
@@ -598,7 +602,16 @@ interface LegIssue {
   readonly message: string;
 }
 
-function legIssue(i: number, v: RunPoint, minStraight: number, pipe = false, pipeAngles?: readonly number[], riseSlopes?: readonly number[], units: UnitSystem = DEFAULT_UNIT_SYSTEM, workFrameDeg = 0, joinedDeg: readonly number[] = []): LegIssue | null {
+/** Keep the advised minimum rounded up. If the measured leg would print the same, show more precision. */
+function shortLegLengths(actualMm: number, minimumMm: number, units: UnitSystem) {
+  const minimum = lengthText(minimumMm, units, { round: "up" });
+  const measured = lengthText(actualMm, units);
+  if (measured !== minimum) return { actual: measured, minimum };
+  const fine = fineLengthText(actualMm, units);
+  return { actual: fine === fineLengthText(minimumMm, units) ? `just under ${minimum}` : fine, minimum };
+}
+
+function legIssue(i: number, v: RunPoint, minStraight: number, pipe = false, pipeAngles?: readonly number[], riseSlopes?: readonly number[], units: UnitSystem = DEFAULT_UNIT_SYSTEM, workFrameDeg = 0, joinedDeg: readonly number[] = [], arbitraryHeading = false): LegIssue | null {
   const geometry = (message: string): LegIssue => ({ code: "unsupported_geometry", message });
   // Pipe may be pitched off level up to MAX_PITCH_IN_PER_FT (a sloped drain).
   const flat = Math.abs(v.z) < 0.01 || (pipe && Math.abs(v.z) <= (Math.hypot(v.x, v.y) * MAX_PITCH_IN_PER_FT) / 12 + 0.01);
@@ -609,12 +622,15 @@ function legIssue(i: number, v: RunPoint, minStraight: number, pipe = false, pip
     if (Math.abs(v.z) < 25.4) return geometry(`Leg ${i + 1} is ${fineLengthText(Math.abs(v.z), units)} off level, so it reads as a slope; legs run level, straight up and down, or ${at}. Check the heights of the endpoints and any intermediate points`);
     return geometry(`Leg ${i + 1} climbs at an angle; legs run level, straight up and down, or ${at}`);
   }
-  if (!plumb) {
+  if (!plumb && !arbitraryHeading) {
     const planWhy = ductLegPlanIssue(i, v, pipe, pipeAngles, workFrameDeg, units, minStraight, joinedDeg);
     if (planWhy) return geometry(planWhy);
   }
   const length = len3(v);
-  if (length < minStraight - 1e-3) return { code: "min_straight_length", message: `Leg ${i + 1} would be ${lengthText(length, units)}; the shortest straight piece is ${lengthText(minStraight, units, { round: "up" })}` };
+  if (length < minStraight - 1e-3) {
+    const { actual, minimum } = shortLegLengths(length, minStraight, units);
+    return { code: "min_straight_length", message: `Leg ${i + 1} would be ${actual}; the shortest straight piece is ${minimum}` };
+  }
   return null;
 }
 
@@ -673,7 +689,29 @@ function routeRun(model: ModelState, given: Extract<RoutingCommand, { type: "rou
   const maxTurn = anyAngleTurnLimit(cmd.domain) ?? undefined;
   // Rises slope at the angles the run's elbow families are made for (`runSlopeAngles`).
   const riseSlopes = runSlopeAngles(cmd.domain, system.systemKind, cmd.size);
-  let nodes = routeNodes(b, start, end, turnDepth, riseSlopes, given.elevationMm !== undefined);
+  // A route already drawn on the centreline an eccentric transition puts it on starts there; one drawn straight on is moved onto it once it is built.
+  const joinedAt = new Map<Anchor, RunPoint>();
+  const lastHeight = [...cmd.points].reverse().find((p) => p.elevationMm !== undefined)?.elevationMm ?? cmd.elevationMm;
+  const onShiftedCentre = (a: Anchor | null, drawn: Vec2 | undefined, heightMm: number): Anchor | null => {
+    if (!a?.size || !a.ref || !drawn || isVertical(a.outward)) return a;
+    const shift = routeTransitionShift(fitSystem, cmd.domain, a.size, cmd.size, a.outward);
+    if (!shift || len3(shift) <= model.settings.connectorToleranceMm) return a;
+    const t = unit3(a.outward);
+    const along = (drawn.x - a.position.x) * t.x + (drawn.y - a.position.y) * t.y;
+    const across = { x: drawn.x - a.position.x - t.x * along, y: drawn.y - a.position.y - t.y * along };
+    const tol = model.settings.connectorToleranceMm;
+    if (Math.hypot(across.x - shift.x, across.y - shift.y) > tol || Math.abs(heightMm - (a.position.z + shift.z)) > tol) return a;
+    const seated: Anchor = { ...a, position: round3(add3(a.position, shift)) };
+    joinedAt.set(seated, a.position);
+    return seated;
+  };
+  start = onShiftedCentre(start, cmd.points[0], cmd.elevationMm);
+  end = onShiftedCentre(end, cmd.points[cmd.points.length - 1], lastHeight);
+  const freeHeading = arbitraryPipeHeadings(cmd.domain, system.systemKind);
+  // Two fixed ports determine the pitch and bearing of a straight reach.
+  let nodes = freeHeading && start && end && cmd.from?.kind === "part" && cmd.to?.kind === "part" && cmd.points.length === 0
+    ? [start.position, end.position]
+    : routeNodes(b, start, end, turnDepth, riseSlopes, given.elevationMm !== undefined);
   if (nodes.length < 2) refuse("invalid_value", "A route needs at least two points far enough apart");
   if (profile && (b.otherLevels.size > 0 || nodes.some((point) => Math.abs(point.z - (nodes[0]?.z ?? point.z)) > 0.001))) {
     refuse("unsupported_geometry", "A profile path stays level. Use separate level runs instead of a riser or slope");
@@ -751,7 +789,7 @@ function routeRun(model: ModelState, given: Extract<RoutingCommand, { type: "rou
     if (!from || !to) continue;
     const v = sub3(to, from);
     // Small pipe may be shorter than the model's setting (`shortestStraightMm`); its fittings' take-outs are checked once they are chosen.
-    const issue = legIssue(i, v, shortestStraightMm(model.settings, cmd.size), pipe, pipeAngles, riseSlopes, unitSystemOf(model), workDeg, joinedDeg);
+    const issue = legIssue(i, v, shortestStraightMm(model.settings, cmd.size), pipe, pipeAngles, riseSlopes, unitSystemOf(model), workDeg, joinedDeg, freeHeading);
     if (issue) {
       // A leg turning out of an up- or down-facing connector: say how deep the turn needs, not just this leg.
       const at = i === 0 ? start : i + 2 === pts.length ? end : null;
@@ -781,7 +819,7 @@ function routeRun(model: ModelState, given: Extract<RoutingCommand, { type: "rou
   if (!firstLeg || !lastLeg) refuse("invalid_value", "A route needs at least one straight piece");
   // An elbow right on the straight piece's open end the route starts on: the turn is between that piece and the first leg.
   const straightDot = straightJoinDot(cmd.domain);
-  const turnOn = cmd.turnAtStart && start?.kind === "run_end" && start.ref && b.working[start.ref.elementId]?.kind === "run_segment" && dot3(firstLeg, start.outward) < straightDot ? start.ref : null;
+  const turnOn = allowsTurnAtStart(b.model, cmd) && start?.ref && dot3(firstLeg, start.outward) < straightDot ? start.ref : null;
   let turnAtStartDeg: number | null = null;
   if (turnOn && start) {
     if (start.size) refuse("profile_incompatible", `An elbow right at ${start.label} has to be its size; route straight out first to change size`, [turnOn.elementId]);
@@ -1084,11 +1122,13 @@ function routeRun(model: ModelState, given: Extract<RoutingCommand, { type: "rou
       return;
     }
     if (a.size) {
+      // The body grows from the connector into the run; a run drawn on an eccentric transition's shifted centreline meets port b there.
+      const joined = joinedAt.get(a) ?? at;
       const f = fitting({
         fittingType: "transition",
         label: fittingLabel("transition", rules, null),
-        position: at,
-        ports: [port("a", at, p3(-intoRun.x, -intoRun.y, -intoRun.z), a.size, a.ref), port("b", at, intoRun, cmd.size, { elementId: seg.id, port: which })],
+        position: joined,
+        ports: [port("a", joined, p3(-intoRun.x, -intoRun.y, -intoRun.z), a.size, a.ref), port("b", at, intoRun, cmd.size, { elementId: seg.id, port: which })],
       });
       linkSeg(i, which, { elementId: f.id, port: "b" });
       anchorEdit(a.ref, { elementId: f.id, port: "a" });
@@ -1112,9 +1152,18 @@ function routeRun(model: ModelState, given: Extract<RoutingCommand, { type: "rou
   for (const s of segments) b.put(s);
   for (const f of fittings) b.put(f);
   for (const el of edits.values()) b.put(el);
+  // An eccentric transition the route made keeps one side flat: the run beyond it goes onto the shifted centreline.
+  const carried = new Set<ElementId>(b.touched);
+  const shifted = settledShiftWords(b.reader, b.working, settleTransitionShifts(b.reader, b.working, carried, fittings.filter((f) => f.fittingType === "transition").map((f) => f.id)));
+  for (const id of carried) {
+    const el = b.working[id];
+    if (el) b.put(el);
+  }
   // Real fittings take real length: a leg too short for the fittings at its ends is refused, and nothing is created.
   const shorter = shorterTurnFinder(fitSystem, cmd.domain, b.model.settings);
-  segments.forEach((s, i) => {
+  segments.forEach((made, i) => {
+    const s = b.working[made.id];
+    if (s?.kind !== "run_segment") return;
     const short = legTooShort(b.working, s, legOf[i] ?? i, unitSystemOf(b.model), shorter);
     if (short) refuse("min_straight_length", short, [s.id]);
   });
@@ -1125,8 +1174,29 @@ function routeRun(model: ModelState, given: Extract<RoutingCommand, { type: "rou
   }
   const authored: AuthoredWrite[] = segments.map((s) => ({ elementId: s.id, field: "size", value: s.size }));
   // A last-resort fitting the route made (an add-on's `lastResort` family) is said, never silent.
-  const warnings = lastResortFittingWords(b.model.elements, b.working, b.touched);
+  const warnings = [...shifted, ...lastResortFittingWords(b.model.elements, b.working, b.touched)];
   return finish(b.reader, b.working, b.touched, authored, NO_INTENTS, warnings.length > 0 ? { summary: warnings } : {});
+}
+
+/**
+ * How far off the connector's centreline a route of `size` sits once the
+ * transition this system places between them is built (an eccentric one keeps
+ * a side flat), for a route leaving the connector along `outward`. Null when
+ * no lofted transition goes there.
+ */
+function routeTransitionShift(system: MepSystem, domain: RunDomain, from: RunSize, size: RunSize, outward: RunPoint): RunPoint | null {
+  let fields: Pick<RunFitting, "family" | "params">;
+  try {
+    fields = chooseFitting(system, "transition", domain, [from, size], undefined, undefined).fields;
+  } catch (err) {
+    // The route refuses in its own words when it comes to place it.
+    if (err instanceof KernelError) return null;
+    throw err;
+  }
+  const rf = resolveFitting(null, { fittingType: "transition", ports: [], domain, ...fields });
+  if (!rf || rf.family.geometry !== "transition") return null;
+  const t = unit3(outward);
+  return transitionShiftVector(transitionShape(from, size, rf), t, widthAxisFor(t, RISER_DEFAULT_WIDTH_AXIS));
 }
 
 /** The family row a system's turns of this size are made with (its elbow slot's family), or null when no add-on here makes it. */
@@ -1367,6 +1437,7 @@ function legTooShort(elements: Readonly<Record<string, BimElement>>, seg: RunSeg
   }
   const what = words.length === 2 && words[0] === words[1] ? `two ${words[0]}s` : words.join(" and ");
   const need = piece.cutStart + piece.cutEnd;
+  const { actual, minimum } = shortLegLengths(need + piece.lengthMm, need, units);
   const used = names.length > 0 ? ` (${names.join(" and ")})` : "";
   const swap = shorter?.(elements, seg);
   const lastResort = swap?.find((o) => o.lastResort)?.lastResort?.trim().replace(/[.\s]+$/, "");
@@ -1374,7 +1445,7 @@ function legTooShort(elements: Readonly<Record<string, BimElement>>, seg: RunSeg
   const hint = swap && swap.length > 0
     ? `: ${routeFittingsWords(swap)} (${swap.map((o) => familyWords(o.family) ?? o.family).join(" and ")}) ${swap.length > 1 ? "leave" : "leaves"} room${lastResort ? `, but only as a last resort: ${lastResort}` : ""}`
     : "";
-  return `Leg ${i + 1} is ${lengthText(need + piece.lengthMm, units)} long, but the ${what} there ${words.length > 1 ? "need" : "needs"} ${lengthText(need, units, { round: "up" })}${used}. Move the point or pick a shorter fitting${hint}.`;
+  return `Leg ${i + 1} is ${actual} long, but the ${what} there ${words.length > 1 ? "need" : "needs"} ${minimum}${used}. Move the point or pick a shorter fitting${hint}.`;
 }
 
 /** Null when a segment's straight piece is long enough for the fittings at its ends; else the reason, starting with a verb. */
@@ -1382,7 +1453,8 @@ export function roomForFittings(elements: Readonly<Record<string, BimElement>>, 
   const piece = straightPiece(elements, seg);
   if (piece.lengthMm >= -0.5) return null;
   const need = piece.cutStart + piece.cutEnd;
-  return `is ${lengthText(need + piece.lengthMm, units)} long, but the fittings at its ends need ${lengthText(need, units, { round: "up" })}; make it longer or choose tighter fittings`;
+  const { actual, minimum } = shortLegLengths(need + piece.lengthMm, need, units);
+  return `is ${actual} long, but the fittings at its ends need ${minimum}; make it longer or choose tighter fittings`;
 }
 
 /** The largest branch of `size`'s shape that `trunk` takes on `face`, to whole inches (null when none does). */
@@ -1533,6 +1605,9 @@ export function resizeRoutedRun(model: ModelState, segmentId: ElementId, size: R
     if (resized?.kind === "run_segment" && resized.branches.length > 0) prop.rehost(resized);
   }
   const refits = refitTouched(working, touched);
+  // A transition on the edge of the run changed size on one side: an eccentric one's centre shift changed with it, and the run beyond its far end follows.
+  const edges = boundary.map(({ ref }) => ref.elementId).filter((id) => working[id]?.kind === "run_fitting");
+  refits.push(...settledShiftWords(reader, working, settleTransitionShifts(reader, working, touched, edges)));
   return finish(reader, working, touched, authored, () => authored.map((a) => ({ kind: "field_equals" as const, elementId: a.elementId, field: a.field, value: a.value })), refits.length > 0 ? { summary: refits } : {});
 }
 

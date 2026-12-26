@@ -120,7 +120,7 @@ function scheduleIndex(model: Pick<ModelState, "elements">): ScheduleIndex {
     category: (c) => {
       const table = elementKindTable();
       let lists = listsByTable.get(table);
-      if (!lists) listsByTable.set(table, (lists = new Map()));
+      if (!lists) listsByTable.set(table, (lists = new Map<ScheduleCategory, readonly BimElement[]>()));
       const known = lists.get(c);
       if (known) return known;
       const out = categoryKinds(elements, c, table);
@@ -389,7 +389,7 @@ export function layoutScheduleTable(evaluated: EvaluatedSchedule, opts: Schedule
   }));
   // Format each body cell once so column measurement, line wrapping, and link href emission stay in lockstep.
   // Fast-path ordinary non-link cells without allocating per-cell options or wrapper objects.
-  const formattedRows: (readonly string[])[] = new Array(evaluated.rows.length);
+  const formattedRows = new Array<readonly string[]>(evaluated.rows.length);
   let sparseHrefs: ((string | undefined)[] | undefined)[] | null = null;
   for (let r = 0; r < evaluated.rows.length; r++) {
     const cells = evaluated.rows[r]!;
@@ -452,11 +452,11 @@ export function layoutScheduleTable(evaluated: EvaluatedSchedule, opts: Schedule
   const lineCount = Math.max(1, ...headingLines.map((l) => l.length));
   const headingHeight = rowHeight + (lineCount - 1) * textSize * 1.4;
   const lead = textSize * 1.38;
-  const cellLines: string[][][] = new Array(formattedRows.length);
+  const cellLines = new Array<string[][]>(formattedRows.length);
   const cellHrefs: (string | undefined)[][] = sparseHrefs
     ? formattedRows.map((_, r) => sparseHrefs![r] ?? [])
     : [];
-  const rowHeights: number[] = new Array(formattedRows.length);
+  const rowHeights = new Array<number>(formattedRows.length);
   for (let r = 0; r < formattedRows.length; r++) {
     const formatted = formattedRows[r]!;
     const style = evaluated.rowStyles?.[r];
@@ -467,7 +467,7 @@ export function layoutScheduleTable(evaluated: EvaluatedSchedule, opts: Schedule
       continue;
     }
     const bold = style === "footer" || style === "total";
-    const rowWrapped: string[][] = new Array(formatted.length);
+    const rowWrapped = new Array<string[]>(formatted.length);
     let maxL = 1;
     for (let j = 0; j < formatted.length; j++) {
       const lines = wrapCellText(formatted[j]!, widths[j] ?? MIN_COL_MM, textSize, bold, MAX_CELL_LINES, padMm);
@@ -543,7 +543,6 @@ export function drawScheduleTable(prims: Primitive[], table: ScheduleTable, topL
   const titleAnchor = titleAlign === "left" ? "start" : "middle";
   const titleX = titleAlign === "left" ? x0 + padMm : x0 + width / 2;
   prims.push({ kind: "text", at: { x: titleX, y: y0 + titleHeight * 0.68 }, text: evaluated.title, size: textSize * 1.2, anchor: titleAnchor, bold: true });
-  pushTableOuterBorder(prims, x0, y0, width, bottom - y0, border, { pen: "wide", headerBottomY: bodyTop });
   if (border !== "none" || rowDivider !== "none") {
     prims.push({ kind: "line", a: { x: x0, y: gridTop }, b: { x: x0 + width, y: gridTop }, pen: "medium" });
   }
@@ -639,6 +638,8 @@ export function drawScheduleTable(prims: Primitive[], table: ScheduleTable, topL
       for (const [a, b] of spans) prims.push({ kind: "line", a: { x, y: a }, b: { x, y: b }, pen: colPen });
     }
   }
+  // The frame straddles the edge. Paint it after row fills so they cannot cover its inner half.
+  pushTableOuterBorder(prims, x0, y0, width, bottom - y0, border, { pen: "wide", headerBottomY: bodyTop });
   const footerLines = table.footerNoteLines;
   const footerH = table.footerNotesHeight ?? 0;
   if (footerLines && footerLines.length > 0 && footerH > 0) {

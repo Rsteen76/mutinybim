@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { BookOpen, CheckCircle2, ChevronRight, CircleHelp, RefreshCw, ShieldCheck, SlidersHorizontal, TriangleAlert, X } from 'lucide-react'
-import type { Command, ModelState, SampledCameraPose } from '@permitzip/bim-kernel'
+import { unitSystemOf, type Command, type ModelState, type SampledCameraPose } from '@permitzip/bim-kernel'
 import { requireAddOns } from '../../contracts/building-model/add-ons'
 import { InspectDecisionPanel } from './InspectDecisionPanel'
 import { Button as SharedButton, Input as SharedInput } from '@permitzip/bim-ui'
@@ -93,6 +93,19 @@ function FindingRow({ finding, onSelect, acceptBlocked, onAccept, onInspect }: {
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
   const tooShort = reason.trim().length < 3
+  const accept = async () => {
+    setSaving(true)
+    try {
+      await onAccept(reason.trim())
+      toast.success('Finding accepted')
+      setAccepting(false)
+    } catch (err) {
+      console.error('[coordination] accepting failed', err)
+      toast.error(err instanceof Error ? err.message : 'Accepting failed')
+    } finally {
+      setSaving(false)
+    }
+  }
   return (
     <Item variant="outline" size="sm" data-testid="coordination-finding" data-rule={finding.rule} data-finding-id={finding.id}>
       <ItemHeader className="min-w-0 flex-wrap">
@@ -130,19 +143,7 @@ function FindingRow({ finding, onSelect, acceptBlocked, onAccept, onInspect }: {
                 data-testid="coordination-accept-confirm"
                 disabled={tooShort || saving}
                 title={tooShort ? 'Say why in a few words first' : undefined}
-                onClick={async () => {
-                  setSaving(true)
-                  try {
-                    await onAccept(reason.trim())
-                    toast.success('Finding accepted')
-                    setAccepting(false)
-                  } catch (err) {
-                    console.error('[coordination] accepting failed', err)
-                    toast.error(err instanceof Error ? err.message : 'Accepting failed')
-                  } finally {
-                    setSaving(false)
-                  }
-                }}
+                onClick={() => void accept()}
               >
                 {saving ? <Spinner /> : null}
                 Accept
@@ -198,6 +199,20 @@ function RetractButton({ what, acceptance, blocked, onRetract }: { what: string;
   const [reason, setReason] = useState('')
   const [saving, setSaving] = useState(false)
   const tooShort = reason.trim().length < 3
+  const retract = async () => {
+    setSaving(true)
+    try {
+      await onRetract(reason.trim())
+      toast.success('Acceptance retracted; the finding shows again')
+      setOpen(false)
+      setReason('')
+    } catch (err) {
+      console.error('[coordination] retracting failed', err)
+      toast.error(err instanceof Error ? err.message : 'Retracting failed')
+    } finally {
+      setSaving(false)
+    }
+  }
   return (
     <AlertDialog
       open={open}
@@ -230,20 +245,7 @@ function RetractButton({ what, acceptance, blocked, onRetract }: { what: string;
             data-testid="coordination-retract-confirm"
             disabled={tooShort || saving}
             title={tooShort ? 'Say why in a few words first' : undefined}
-            onClick={async () => {
-              setSaving(true)
-              try {
-                await onRetract(reason.trim())
-                toast.success('Acceptance retracted; the finding shows again')
-                setOpen(false)
-                setReason('')
-              } catch (err) {
-                console.error('[coordination] retracting failed', err)
-                toast.error(err instanceof Error ? err.message : 'Retracting failed')
-              } finally {
-                setSaving(false)
-              }
-            }}
+            onClick={() => void retract()}
           >
             {saving ? <Spinner /> : null}
             Retract
@@ -288,7 +290,11 @@ const FINDING_ROW_PX = 96
 export function CoordinationPane({ actorName, onWitness, onPreviewDecision, projectId, modelId, model, acceptBlocked, manageBlocked = null, onSelect, onClose, questions, submittals, title = 'Coordination', needs, submit, onToggleStrictProvenance }: Props) {
   const { state, config, currentIndex, localOnly, setConfig, accept, retract, saveSettings, retry } = useCoordinationFrom(useEditorHost().data.coordination, projectId, modelId, model)
   const serviceBlocked = localOnly ? 'Accepting a finding requires a coordination service' : acceptBlocked
-  const [view, setView] = useState<PaneView>('needs')
+  // A link or pin click supplies a fresh request, even when the same pin is clicked again.
+  // A manual choice stays in effect until the next request.
+  const focus = questions?.focusRequest ?? null
+  const [choice, setChoice] = useState<{ view: PaneView; focus: QuestionsListProps['focusRequest'] } | null>(null)
+  const view = choice && choice.focus === focus ? choice.view : focus ? 'questions' : 'needs'
   const [rulesExpanded, setRulesExpanded] = useState(false)
   const [storybookExpanded, setStorybookExpanded] = useState(false)
   const showChecks = needs === undefined || view === 'checks'
@@ -322,7 +328,7 @@ export function CoordinationPane({ actorName, onWitness, onPreviewDecision, proj
   const [review, setReview] = useState<{ shot: DecisionReview; snapshot: ModelState; settings: LintConfig } | null>(null)
   const attempt = useRef(0)
   useEffect(() => () => { attempt.current++ }, [model, config, state])
-  const inspect = onPreviewDecision && model && state.status === 'ready' ? async (finding: Finding) => {
+  const inspectDecision = onPreviewDecision && model && state.status === 'ready' ? async (finding: Finding) => {
     if (state.revision !== model.revision || state.modelId !== model.modelId || state.settings !== config) {
       toast.error('The model or check changed. Wait for the current results.')
       return
@@ -341,9 +347,10 @@ export function CoordinationPane({ actorName, onWitness, onPreviewDecision, proj
       if (current === attempt.current) toast.error(error instanceof Error ? error.message : 'Unable to inspect this decision.')
     }
   } : undefined
+  const inspect: Inspect = inspectDecision && ((finding) => void inspectDecision(finding))
 
   if (review && onPreviewDecision) {
-    return <InspectDecisionPanel onWitness={onWitness} review={review.shot} onPreview={onPreviewDecision} onBack={() => setReview(null)}
+    return <InspectDecisionPanel onWitness={onWitness} review={review.shot} units={unitSystemOf(review.snapshot)} onPreview={onPreviewDecision} onBack={() => setReview(null)}
       submit={submit} blocked={acceptBlocked} stale={review.snapshot !== model || review.settings !== config} />
   }
 
@@ -379,7 +386,7 @@ export function CoordinationPane({ actorName, onWitness, onPreviewDecision, proj
       {/* A short window (a phone, 488 x 640): the controls scroll away with the content and the list keeps room to show and scroll its findings. */}
       <CardContent className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto overscroll-contain px-4" data-testid="coordination-body">
         {needs && (
-          <ToggleGroup type="single" variant="outline" size="sm" value={view} onValueChange={(v) => v && setView(v as PaneView)} aria-label="Show" className="max-w-full flex-wrap justify-start" data-testid="checklist-filters">
+          <ToggleGroup type="single" variant="outline" size="sm" value={view} onValueChange={(v) => v && setChoice({ view: v as PaneView, focus })} aria-label="Show" className="max-w-full flex-wrap justify-start" data-testid="checklist-filters">
             <ToggleGroupItem value="needs" data-testid="checklist-filter-needs">
               Needs {needs.count}
             </ToggleGroupItem>
@@ -455,7 +462,7 @@ export function CoordinationPane({ actorName, onWitness, onPreviewDecision, proj
             disabled={localOnly}
             title={localOnly ? 'Saving defaults requires a coordination service' : 'Save this check and tolerance as your default on this model'}
             onClick={() =>
-              saveSettings(config)
+              void saveSettings(config)
                 .then(() => toast.success('Saved as your default for this model'))
                 .catch((err: unknown) => {
                   console.error('[coordination] saving settings failed', err)

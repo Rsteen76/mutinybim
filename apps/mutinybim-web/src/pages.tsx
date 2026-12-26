@@ -17,6 +17,8 @@ import { approvalPlanEvidence, type ApprovalStanding } from "./approval-plan";
 import { Alert, Badge, Button, buttonVariants, Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle, cn, Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle, Field, FieldHint, Input, Label, NativeSelect, Separator, Textarea } from "@permitzip/bim-ui";
 import type { OAuthProviderConfig, QuoteConfig, WebConfig } from "./config";
 import { approvalTitle, type PendingApproval } from "./assistant-approvals";
+import { ConsequencesCard } from "./consequences-card";
+import { CONSEQUENCES_HEADING, readConsequenceLines } from "@permitzip/bim-script";
 import type { ActiveSessionRow, AgentKeyRow, AssistantGrantRow, LinkedModelRow, ModelAccess, ModelCreation, ModelRow, SharedModelRow, ShareRow, UserRow } from "./db";
 import type { LinkedProvider, LinkedView } from "./linked-hosts";
 import { DEFAULT_STARTER, HOST_STARTER_ADDONS, previewsOfStarters, type ModelSummary, type PrivateCopySharing, type StarterPreview } from "./models";
@@ -24,7 +26,7 @@ import { fileGroups, fileKindHint, fileKindLabel, formatBytes, type ModelFile, t
 import { INVITATION_DAYS, type Invitation, type InvitationCard } from "./model-invitations";
 import type { Transfer } from "./model-transfers";
 import type { PublishableNote } from "./note-publication";
-import { formatWhen, page, waitingApprovalsOf, type Flash, type FrameUser } from "./ui";
+import { formatWhen, page, REVIEW_PAGE_WORDS, waitingApprovalsOf, type Flash, type FrameUser } from "./ui";
 
 function frameUser(user: UserRow): FrameUser {
   return { displayName: user.display_name, email: user.email, scheme: user.color_scheme, waitingApprovals: waitingApprovalsOf(user.id) };
@@ -122,7 +124,7 @@ export function landingPage(config: WebConfig): string {
   const points: readonly [string, string][] = [
     ["Your models, saved.", "Open them from any computer, with branches and saved versions kept."],
     ["Work together.", "Share a model with a colleague to view or edit, and see each other's changes live."],
-    ["Your AI, your bill.", "Paste your own Claude, ChatGPT or Grok key, or connect your assistant app. This app pays for no AI and never sees your key."],
+    ["Your AI, your bill.", "Paste your own Claude, ChatGPT, Grok or OpenRouter key, or connect your assistant app. This app pays for no AI and never sees your key."],
     ["Open source.", "The same engine runs on your own computer with npm run demo."],
   ];
   return page(
@@ -566,6 +568,62 @@ function OwnModel({ m }: { m: ModelRow }) {
         </ConfirmForm>
       </div>
     </li>
+  );
+}
+
+/** A model this person can open, and any meetings on it now. */
+export interface MeetRow {
+  readonly id: string;
+  readonly name: string;
+  /** Whose it is, when somebody shared it. */
+  readonly owner: string | null;
+  readonly changed: string;
+  readonly meetings: readonly { readonly modelId: string; readonly people: number }[];
+}
+
+/** Opening one of these puts the person straight into the meeting, or starts it. Access is checked there as for any model link. */
+function meetHref(row: MeetRow, modelId = row.id): string {
+  const branch = modelId === row.id ? "" : `&branch=${encodeURIComponent(modelId.slice(row.id.length + 1))}`;
+  return `/m/${row.id}?view=3d&meet=1${branch}`;
+}
+
+/** Pick a project and go in. Meetings that are on come first. */
+export function meetPage(config: WebConfig, user: UserRow, rows: readonly MeetRow[]): string {
+  return page(
+    <>
+      <PageTitle lede="Walk a project together and talk while you do. Pick one to go straight in.">Meet</PageTitle>
+      {rows.length === 0 ? (
+        <ModelEmpty title="No projects yet">
+          <a href="/models">Make a model</a> or ask someone to share theirs, then meet in it.
+        </ModelEmpty>
+      ) : (
+        <ul className="flex flex-col gap-2" data-testid="meet-projects">
+          {rows.map((row) => (
+            <li key={row.id} className="flex flex-wrap items-center gap-3 rounded-(--mutiny-radius) border border-(--mutiny-border) bg-(--mutiny-field) px-3 py-2.5" data-meet-model={row.id}>
+              <div className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate font-semibold">{row.name}</span>
+                <span className="text-xs text-(--mutiny-muted)">
+                  {row.owner && `${row.owner}'s · `}changed {formatWhen(row.changed)}
+                </span>
+              </div>
+              {row.meetings.map((m) => (
+                <Button key={m.modelId} asChild size="sm">
+                  <a href={meetHref(row, m.modelId)}>
+                    {m.people} {m.people === 1 ? "person" : "people"} in{m.modelId === row.id ? "" : " a copy"} now · Join
+                  </a>
+                </Button>
+              ))}
+              {row.meetings.some((m) => m.modelId === row.id) ? null : (
+                <Button asChild size="sm" variant="outline">
+                  <a href={meetHref(row)}>Start</a>
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>,
+    { title: "Meet", user: frameUser(user), quote: config.quote, current: "meet" },
   );
 }
 
@@ -1502,19 +1560,26 @@ export function settingsPage(
               <option value="anthropic">Anthropic (Claude)</option>
               <option value="openai">OpenAI (ChatGPT models)</option>
               <option value="xai">xAI (Grok)</option>
+              <option value="openrouter">OpenRouter (many vendors, one key)</option>
               <option value="compatible">Another provider with an OpenAI-style address</option>
             </NativeSelect>
           </Field>
           <Field className="hidden group-data-[provider=compatible]:flex">
             <Label htmlFor="ai-base">Address</Label>
             <Input id="ai-base" name="baseUrl" type="url" placeholder="https://api.example.com/v1" />
-            <FieldHint>Ends in /v1.</FieldHint>
+            <FieldHint>Starts with https:// and ends in /v1.</FieldHint>
           </Field>
-          <Field>
-            <Label htmlFor="ai-model">Model</Label>
-            <Input id="ai-model" name="model" />
-            <FieldHint>Leave blank for the provider's usual one.</FieldHint>
+          <Field className="group-data-[provider=compatible]:hidden">
+            <Label htmlFor="ai-model-choice">Model</Label>
+            <NativeSelect id="ai-model-choice" name="modelChoice" />
+            <FieldHint>The models MutinyBIM knows for this provider. Pick “Another model” to type a name.</FieldHint>
           </Field>
+          <Field className="hidden group-data-[model=other]:flex">
+            <Label htmlFor="ai-model">Model name</Label>
+            <Input id="ai-model" name="model" spellCheck={false} autoComplete="off" />
+            <FieldHint>Type the name exactly as your provider writes it.</FieldHint>
+          </Field>
+          <FieldHint className="model-hint -mt-1" aria-live="polite" />
           <Field>
             <Label htmlFor="ai-key">API key</Label>
             <Input id="ai-key" name="key" type="password" autoComplete="off" spellCheck={false} placeholder="Paste your key" />
@@ -1748,14 +1813,15 @@ export function assistantConsentPage(_config: WebConfig, user: UserRow, consent:
 
 const APPROVAL_STATE_WORDS: Record<PendingApproval["state"], string> = {
   waiting: "Waiting for you",
-  approved: "Approved, not applied yet",
+  approved: "Approved",
   declined: "Declined",
   landed: "Applied",
   failed: "Couldn't apply",
   expired: "Dropped",
 };
 
-function ApprovalBadge({ state, returned = false }: { state: PendingApproval["state"]; returned?: boolean }) {
+function ApprovalBadge({ state, returned = false, outdated = false }: { state: PendingApproval["state"]; returned?: boolean; outdated?: boolean }) {
+  if (outdated && state === "waiting") return <Badge variant="secondary">Out of date</Badge>;
   return <Badge variant={state === "waiting" ? "default" : !returned && (state === "failed" || state === "declined") ? "destructive" : "secondary"}>{returned ? "Returned for changes" : APPROVAL_STATE_WORDS[state]}</Badge>;
 }
 
@@ -1767,13 +1833,31 @@ function ApprovalButtons({ item, stale = false }: { item: PendingApproval; stale
         Approve
       </Button>
       <Button type="submit" name="decision" value="decline" variant="outline">
-        Decline
+        {stale ? "Dismiss" : "Decline"}
       </Button>
     </form>
   );
 }
 
+/** A request with a plan is approved on its own page; one the model has moved past can only be dismissed. */
+function ApprovalListActions({ item, outdated }: { item: PendingApproval; outdated: string | undefined }) {
+  if (item.kind !== "retry" || !approvalPlanEvidence(item.landing)) return <ApprovalButtons item={item} />;
+  const review = <Button asChild size="sm" variant="outline"><a href={`/approvals/${item.id}`}>{outdated ? "See what changed" : "Review before and after"}</a></Button>;
+  return (
+    <>
+      <CardDescription>{outdated ?? REVIEW_PAGE_WORDS}</CardDescription>
+      {outdated ? (
+        <form method="post" action={`/approvals/${item.id}`} className="flex flex-wrap gap-2">
+          <Button type="submit" name="decision" value="decline" size="sm" variant="outline">Dismiss</Button>
+          {review}
+        </form>
+      ) : review}
+    </>
+  );
+}
+
 export function approvalsPage(config: WebConfig, user: UserRow, items: readonly PendingApproval[], hosted: readonly HostedApprovalCard[] = [], unavailable = false): string {
+  const outdated = new Map(waitingApprovalsOf(user.id).map((w) => [w.id, w.outdated]));
   return page(
     <>
       <PageTitle lede="Review a request and its exact scope before choosing what happens next.">Approvals</PageTitle>
@@ -1797,14 +1881,14 @@ export function approvalsPage(config: WebConfig, user: UserRow, items: readonly 
                     <a href={`/approvals/${item.id}`} className="min-w-0 break-words">
                       {approvalTitle(item)}
                     </a>{" "}
-                    <ApprovalBadge state={item.state} returned={Boolean(returnedPlanReview(item.landing))} />
+                    <ApprovalBadge state={item.state} returned={Boolean(returnedPlanReview(item.landing))} outdated={outdated.get(item.id) !== undefined} />
                   </CardTitle>
                   <CardDescription>
                     {item.clientName} · {formatWhen(new Date(item.createdAt).toISOString())}
                   </CardDescription>
                 </CardHeader>
                 {item.outcome ? <CardDescription>{item.outcome}</CardDescription> : null}
-                {item.kind === "retry" && approvalPlanEvidence(item.landing) ? <Button asChild size="sm" variant="outline"><a href={`/approvals/${item.id}`}>Review before and after</a></Button> : <ApprovalButtons item={item} />}
+                <ApprovalListActions item={item} outdated={outdated.get(item.id)} />
               </Card>
             </li>
           ))}
@@ -1853,6 +1937,14 @@ export function hostedApprovalPage(config: WebConfig, user: UserRow, item: Hoste
   </Card>, { title: item.title, user: frameUser(user), quote: config.quote, current: "approvals" });
 }
 
+function ApprovalWords({ lines, label }: { readonly lines: readonly string[]; readonly label: string }) {
+  return (
+    <pre className="max-h-80 overflow-auto rounded-(--mutiny-radius) border border-(--mutiny-border) bg-(--mutiny-canvas) p-3 text-xs/relaxed whitespace-pre-wrap" aria-label={label}>
+      <code>{lines.join("\n")}</code>
+    </pre>
+  );
+}
+
 export function approvalPage(config: WebConfig, user: UserRow, item: PendingApproval, mode: ApprovalPlanMode = "overlay", stale = false, standing?: ApprovalStanding): string {
   const title = approvalTitle(item);
   const review = item.kind === "retry" ? approvalPlanEvidence(item.landing) : undefined;
@@ -1861,21 +1953,25 @@ export function approvalPage(config: WebConfig, user: UserRow, item: PendingAppr
   const modelHref = baseId ? `/m/${encodeURIComponent(baseId)}${copyId ? `?branch=${encodeURIComponent(copyId)}` : ""}` : null;
   // The request word for word, as the assistant sent it, under the plain title.
   const details = item.summary === title ? item.details : [item.summary, ...item.details];
+  // What the apply really does (read from its staged steps) is drawn as a card between the assistant's words and anything after.
+  // Only the server's leading retry details carry computed consequences.
+  // An assistant summary or a trailing free-text line cannot start a card.
+  const read = item.kind === "retry" && item.details[0] === CONSEQUENCES_HEADING
+    ? { ...readConsequenceLines(item.details), before: item.summary === title ? [] : [item.summary] }
+    : { before: details, block: null, after: [] };
   return page(
     <Card>
       <CardHeader>
         <CardTitle className="flex flex-wrap items-center gap-2 text-2xl">
-          <span className="min-w-0 break-words">{title}</span> <ApprovalBadge state={item.state} returned={Boolean(returnedPlanReview(item.landing))} />
+          <span className="min-w-0 break-words">{title}</span> <ApprovalBadge state={item.state} returned={Boolean(returnedPlanReview(item.landing))} outdated={stale} />
         </CardTitle>
         <CardDescription>
           {item.clientName} wants to make this change in {modelHref ? <a href={modelHref}>“{item.modelName}”</a> : item.modelName}, asked {formatWhen(new Date(item.createdAt).toISOString())}.
         </CardDescription>
       </CardHeader>
-      {details.length > 0 ? (
-        <pre className="max-h-80 overflow-auto rounded-(--mutiny-radius) border border-(--mutiny-border) bg-(--mutiny-canvas) p-3 text-xs/relaxed whitespace-pre-wrap" aria-label="Exactly what changes">
-          <code>{details.join("\n")}</code>
-        </pre>
-      ) : null}
+      {read.before.length > 0 ? <ApprovalWords lines={read.before} label={read.block ? "What the assistant sent" : "Exactly what changes"} /> : null}
+      {read.block ? <ConsequencesCard block={read.block} /> : null}
+      {read.after.length > 0 ? <ApprovalWords lines={read.after} label="Also" /> : null}
       {review ? <ApprovalPlanView id={item.id} review={review} mode={mode} canReturn={canReturn} /> : null}
       {item.state === "waiting" && standing?.state === "rebased" ? (
         <Alert role="status" data-testid="approval-rebased">

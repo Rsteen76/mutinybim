@@ -11,7 +11,7 @@
  * - E-202's Lighting Fixture Schedule (rows combined by type, no groups) keeps
  *   each fixture's WATTS and adds TOTAL W, which shows QTY × WATTS per type.
  */
-import { buildSheetSceneFor, columnVerticalSpan, sceneToSvg, scheduleV2Paper, type ModelState, type ViewElement } from "@permitzip/bim-kernel";
+import { buildSheetSceneFor, columnVerticalSpan, commandSchema, executeCommand, sceneToSvg, scheduleV2Paper, type ModelState, type ViewElement } from "@permitzip/bim-kernel";
 import { openScheduleWithFallback, SCHEDULE_VARIES_TEXT, type RowSet } from "@permitzip/bim-kernel/schedules";
 import { createShowcaseDemoModel } from "../src/seed";
 
@@ -50,6 +50,10 @@ describe("Showcase: grouped schedule rows show the aggregate of their total colu
     expect(members.map((ids) => ids.length)).toEqual([14, 34]);
     expect(quantities(rows, "count")).toEqual([14, 34]);
 
+    // D3-DC reaches the pile cap 457 mm below Level 1. Its neighbour starts at Level 1.
+    expect(members[1]).toContain("col-dh-D3-DC");
+    expect(pieceLengthM(model, "col-dh-D3-DC") - pieceLengthM(model, "col-dh-D2-DC")).toBeCloseTo(0.457, 6);
+
     // Each grouped row's TOTAL LENGTH is the sum of its own pieces' lengths, worked out independently.
     const expected = members.map((ids) => ids.reduce((sum, id) => sum + pieceLengthM(model, id), 0));
     quantities(rows, "total_length").forEach((v, i) => expect(v).toBeCloseTo(expected[i] ?? Number.NaN, 6));
@@ -65,13 +69,19 @@ describe("Showcase: grouped schedule rows show the aggregate of their total colu
     expect(paper.table.evaluated.headings).toEqual(["SECTION", "GRADE", "QTY", "HEIGHT", "TOTAL LENGTH"]);
     expect(paper.table.evaluated.rows).toEqual([
       ["W8×31", "A992", "14 ea", SCHEDULE_VARIES_TEXT, `144'-7 7/8"`],
-      ["W10×33", "A992", "34 ea", SCHEDULE_VARIES_TEXT, `406'-8"`],
-      ["GRAND TOTAL", "", "48 ea", "", `551'-3 7/8"`],
+      ["W10×33", "A992", "34 ea", SCHEDULE_VARIES_TEXT, `408'-2"`],
+      ["GRAND TOTAL", "", "48 ea", "", `552'-9 7/8"`],
     ]);
 
     const svg = sceneToSvg(buildSheetSceneFor(model, "sheet-s301", { projectName: "MutinyBIM Showcase" }));
     expect(svg).toContain("STEEL COLUMN PIECES (BY SECTION)");
-    expect(svg).toContain(">406'-8&quot;<");
+    expect(svg).toContain(">408'-2&quot;<");
+
+    const metric = executeCommand(model, commandSchema.parse({ type: "set_model_unit_system", unitSystem: "metric", expected: "imperial" }));
+    if (!metric.ok) throw new Error(metric.error.message);
+    const metricPaper = scheduleV2Paper(metric.model, view.props!.scheduleV2!);
+    if (metricPaper.kind !== "list") throw new Error("expected a list schedule");
+    expect(metricPaper.table.evaluated.rows.map((row) => row[4])).toEqual(["44 092 mm", "124 409 mm", "168 501 mm"]);
   });
 
   it("E-202's fixture schedule keeps each fixture's WATTS and shows QTY × WATTS in TOTAL W", () => {
@@ -86,14 +96,15 @@ describe("Showcase: grouped schedule rows show the aggregate of their total colu
       expect(t).toBeCloseTo((each[i] ?? 0) * (count[i] ?? 0), 6);
     });
     // Lithonia GTL performance data, 2GTL4 40L LP835. Use full input precision before multiplying.
+    // Room 218 has a fifth row of two for the office target of its use: 116 + 2 = 118, and 118 × 29.83 W = 3,519.94 W.
     const view = model.elements["view-sched-ltg"] as ViewElement;
     const paper = scheduleV2Paper(model, view.props!.scheduleV2!);
     if (paper.kind !== "list") throw new Error("expected a list schedule");
     const { headings, rows: printed } = paper.table.evaluated;
     const troffers = printed.find((r) => r[headings.indexOf("TYPE")] === "Lithonia 2GTL4 40L LP835");
-    expect(troffers?.[headings.indexOf("QTY")]).toBe("116 ea");
+    expect(troffers?.[headings.indexOf("QTY")]).toBe("118 ea");
     expect(troffers?.[headings.indexOf("WATTS")]).toBe("29.83 W");
-    expect(troffers?.[headings.indexOf("TOTAL W")]).toBe("3,460.28 W");
+    expect(troffers?.[headings.indexOf("TOTAL W")]).toBe("3,519.94 W");
     expect(rows.totals?.get("total_watts")?.value).toBeCloseTo(total.filter((t) => !Number.isNaN(t)).reduce((a, b) => a + b, 0), 6);
   });
 });

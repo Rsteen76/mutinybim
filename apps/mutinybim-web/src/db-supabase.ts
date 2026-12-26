@@ -6,6 +6,7 @@
  * app self-contained while letting hosted deployments store accounts, sessions,
  * shares and assistant state in managed Postgres instead of a single SQLite file.
  */
+import { isReadonlyArray } from "@permitzip/bim-kernel";
 import { randomUUID } from "node:crypto";
 import {
   shareRole,
@@ -30,6 +31,7 @@ import {
   type WebStore,
 } from "./db";
 import type { Fetch } from "./oauth";
+import { withinLimit } from "./answer-limit";
 import { invitationAnswer, invitationCard, invitationRow, normalizeInviteEmail } from "./model-invitations";
 import { modelFileId, modelFileRow, recordedFile } from "./model-files";
 import { transferResult, transferRow } from "./model-transfers";
@@ -82,13 +84,15 @@ export function webRest(options: SupabaseStoreOptions) {
     };
     if (init.prefer) headers.prefer = init.prefer;
     if (init.body !== undefined) headers["content-type"] = "application/json";
-    const response = await fetchImpl(`${baseUrl}${pathAndQuery}`, {
-      method: init.method ?? "GET",
-      headers,
-      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-      signal: AbortSignal.timeout(REST_TIMEOUT_MS),
+    const { response, text } = await withinLimit(REST_TIMEOUT_MS, async (signal) => {
+      const response = await fetchImpl(`${baseUrl}${pathAndQuery}`, {
+        method: init.method ?? "GET",
+        headers,
+        ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        signal,
+      });
+      return { response, text: init.method === "HEAD" ? "" : await response.text() };
     });
-    const text = init.method === "HEAD" ? "" : await response.text();
     if (!response.ok) {
       throw new Error(`[mutinybim-web supabase-db] ${init.method ?? "GET"} ${pathAndQuery.split("?")[0]} failed (${response.status}): ${text.slice(0, 300)}`);
     }
@@ -103,10 +107,10 @@ export function webRest(options: SupabaseStoreOptions) {
     return { data, contentRange: response.headers.get("content-range") };
   }
 
-  async function selectRows(table: string, params: Record<string, string>): Promise<unknown[]> {
+  async function selectRows(table: string, params: Record<string, string>): Promise<readonly unknown[]> {
     const query = new URLSearchParams(params).toString();
     const { data } = await request(`/rest/v1/${table}${query ? `?${query}` : ""}`);
-    return Array.isArray(data) ? data : [];
+    return isReadonlyArray(data) ? data : [];
   }
 
   async function selectOne(table: string, params: Record<string, string>): Promise<unknown> {
@@ -209,7 +213,7 @@ export function openSupabaseStore(options: SupabaseStoreOptions): WebStore {
         prefer: "return=representation",
         body: { id: input.id, email: input.email.toLowerCase(), display_name: input.displayName, password_hash: input.passwordHash, created_at: now() },
       });
-      const user = toUser(Array.isArray(data) ? data[0] : data);
+      const user = toUser(isReadonlyArray(data) ? data[0] : data);
       if (!user) throw new Error("[mutinybim-web supabase-db] the new account was not saved");
       return user;
     },
@@ -375,7 +379,7 @@ export function openSupabaseStore(options: SupabaseStoreOptions): WebStore {
         prefer: "return=representation",
         body: { id: input.id, owner_id: input.ownerId, name: input.name, created_at: at, updated_at: at },
       });
-      const model = toModel(Array.isArray(data) ? data[0] : data);
+      const model = toModel(isReadonlyArray(data) ? data[0] : data);
       if (!model) throw new Error("[mutinybim-web supabase-db] the new model was not saved");
       return model;
     },
@@ -575,7 +579,7 @@ export function openSupabaseStore(options: SupabaseStoreOptions): WebStore {
     },
     async takeAssistantCode(codeHash): Promise<AssistantCodeRow | null> {
       const data = await rpc("web_take_assistant_code", { p_code_hash: codeHash });
-      const row = Array.isArray(data) ? data[0] : data;
+      const row = isReadonlyArray(data) ? data[0] : data;
       if (!isRecord(row)) return null;
       return {
         client_id: str(row, "client_id"),
@@ -666,8 +670,9 @@ export function openSupabaseStore(options: SupabaseStoreOptions): WebStore {
         },
       });
     },
-    async updateAssistantApproval(row, expected) {
+    async updateAssistantApproval(row, expected, expectedOutcome) {
       const params = new URLSearchParams({ id: eq(row.id), user_id: eq(row.user_id), state: eq(expected), select: "id" });
+      if (expectedOutcome !== undefined) params.set("outcome", eq(expectedOutcome));
       const { data } = await request(`/rest/v1/assistant_approvals?${params}`, {
         method: "PATCH", prefer: "return=representation", body: { state: row.state, outcome: row.outcome, landing: row.landing ?? null },
       });
@@ -785,7 +790,7 @@ export function openSupabaseStore(options: SupabaseStoreOptions): WebStore {
         open_url: r.openUrl ?? "",
       }));
       const data = await rpc("web_replace_linked_models", { p_user_id: userId, p_provider: provider, p_rows: payload });
-      return Array.isArray(data) ? data.flatMap((r) => toLinkedModel(r) ?? []) : [];
+      return isReadonlyArray(data) ? data.flatMap((r) => toLinkedModel(r) ?? []) : [];
     },
     async linkedOfferAnswered(userId, provider) {
       return (await selectOne("linked_offers", { select: "user_id", user_id: eq(userId), provider: eq(provider) })) !== null;
@@ -807,7 +812,7 @@ export function openSupabaseStore(options: SupabaseStoreOptions): WebStore {
     },
     async takeOAuthState(state): Promise<OAuthStateRow | null> {
       const data = await rpc("web_take_oauth_state", { p_state: state });
-      const row = Array.isArray(data) ? data[0] : data;
+      const row = isReadonlyArray(data) ? data[0] : data;
       if (!isRecord(row)) return null;
       return {
         state: str(row, "state"),

@@ -1,6 +1,6 @@
 import { asCeiling } from "../ceilings/read";
-import { rectangularBeamPrism } from "../elements/beam-prism";
-import { beamSectionMesh, columnSectionPlan, uprightSectionMesh } from "../elements/member-section";
+import { rectangularBeamPrism, rolledBeamMesh } from "../elements/beam-prism";
+import { beamSectionMesh, columnSectionHolePlan, columnSectionPlan, uprightSectionMesh } from "../elements/member-section";
 import { BUILDING_ROLE } from "../drawing/solids";
 import { componentBaseMm, storedComponentHeightMm } from "../elements/component-box";
 import { perp, sub, tiltedZ, unit, type Tilt } from "../geometry";
@@ -10,7 +10,10 @@ import { kindRowOf } from "../kinds/rows";
 import { loadPointPosition } from "../load-points/model";
 import { instanceMaterial, materialIn, parseHexColor, resolveElementSurfaceMaterial } from "../materials/registry";
 import type { MaterialDef } from "../materials/contract";
-import { partGeometryReady, partMaterialMeshes, partMesh } from "../part-model/engine";
+import { partOwnMaterial } from "../materials/part-materials";
+import { partMaterialMeshes, partMesh, partModelReady } from "../part-model/engine";
+import type { PhaseStanding } from "../organization/standing";
+import { meshFileBodyOf, meshFileLoaded } from "../part-model/mesh-file";
 import { withModelPacks } from "../packs/scope";
 import type { DetailLevel } from "../part-model/schema";
 import { mountedPositions } from "../part-mount";
@@ -18,9 +21,10 @@ import { lyingMesh } from "../part-lying";
 import { placedGeometry, placedIntakePrimitives } from "../part-placed";
 import { localBounds, partToWorld, resolveGeometry, type ResolvedPrimitive } from "../parts";
 import { cleanRing2, mergeHolesIntoRing, signedArea2, triangulatePolygon2 } from "../drawing/cap-triangles";
+import { organizationStanding } from "../drawing/view-visibility";
 import { visibleViewLevelElements } from "../drawing/views";
 import { elementFloorMm } from "../view3d";
-import { ceilingBody, slabBody } from "../drawing/layer-bodies";
+import { ceilingBody, slabBody, slabEdgeBodies, type EdgeThickeningBody } from "../drawing/layer-bodies";
 import { wallBodyProfile } from "../placement/surface-bind";
 import { columnVerticalSpan } from "../placement/top-tie";
 import { activeClassRegistry } from "../registry";
@@ -35,6 +39,8 @@ import { isFaceConnection } from "../routing/topology";
 import type { RunPoint, RunSize } from "../routing/types";
 import { serviceById } from "../services/registry";
 import { elementValues } from "../store";
+import { levelOf } from "../fields/providers/level-room";
+import { wholePlates, type UprightBlock } from "../placement/join-pieces";
 import type { BimElement, ElementId, ModelState, PartInstance, PartTypeElement, Vec2 } from "../types";
 import { UNIT_SCALE_FROM_MM } from "./mesh-coordinates";
 import { meshIdSample, type MeshExclusion, type MeshSceneFacts } from "./mesh-manifest";
@@ -191,16 +197,6 @@ function levelElevation(model: ModelState, levelId: string | undefined): number 
   if (!levelId) return 0;
   const level = model.elements[levelId];
   return level?.kind === "level" ? level.elevationMm : 0;
-}
-
-function elementLevelId(model: ModelState, el: BimElement): string | null {
-  if ("levelId" in el && typeof el.levelId === "string") return el.levelId;
-  const levelName = el.partition?.level;
-  if (!levelName) return null;
-  for (const cand of elementValues(model.elements)) {
-    if (cand.kind === "level" && cand.name === levelName) return cand.id;
-  }
-  return null;
 }
 
 function elementDisplayName(model: ModelState, el: BimElement): string {
@@ -389,6 +385,21 @@ function appendPrism(builder: MeshBuilder, rawOutline: readonly Vec2[], rawHoles
   addWallLoop(outer);
   // Holes are CW, so a -> b naturally puts outward normal pointing into the hole cavity!
   for (const h of holes) addWallLoop(h);
+}
+
+/** A turned-down edge: per slab edge, the band's two sides, ends and bottom (the top face is the slab's underside, already there). */
+function appendEdgeThickening(builder: MeshBuilder, edge: EdgeThickeningBody): void {
+  const at = (q: Vec2, z: number): RunPoint => p3(q.x, q.y, tiltedZ(z, edge.tilt, q));
+  for (const seg of edge.segments) {
+    const top = [seg.outerA, seg.outerB, seg.innerTopB, seg.innerTopA].map((q) => at(q, edge.underZ));
+    const bot = [seg.outerA, seg.outerB, seg.innerBotB, seg.innerBotA].map((q) => at(q, edge.bottomZ));
+    // The ring runs counter-clockwise with the slab on its left, so each side a -> b has its outward normal to the right.
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      builder.addFlatQuad(bot[i] as RunPoint, bot[j] as RunPoint, top[j] as RunPoint, top[i] as RunPoint);
+    }
+    builder.addFlatQuad(bot[0] as RunPoint, bot[3] as RunPoint, bot[2] as RunPoint, bot[1] as RunPoint);
+  }
 }
 
 function ringOutline(r: Ring, radialSegments: number): RunPoint[] {
@@ -646,8 +657,10 @@ function appendKindSolidShape(builder: MeshBuilder, shape: KindSolidShape, radia
     return;
   }
   if (shape.form === "prisms") {
-    for (const block of shape.blocks) {
-      appendPrism(builder, block.outline, [], block.z0, block.z1, block.tilt0, block.tilt1);
+    // A body divided round its openings (a roof) exports as its whole plates, with no walls inside it.
+    const plates: readonly (UprightBlock & { readonly holes?: readonly (readonly Vec2[])[] })[] = shape.divided ? wholePlates(shape.blocks) : shape.blocks;
+    for (const block of plates) {
+      appendPrism(builder, block.outline, block.holes ?? [], block.z0, block.z1, block.tilt0, block.tilt1);
     }
     return;
   }
@@ -664,7 +677,8 @@ function appendKindSolidShape(builder: MeshBuilder, shape: KindSolidShape, radia
 
 function appendClassSolidParts(builder: MeshBuilder, parts: readonly ClassSolidPart[], radialSegments: number, creaseAngleDeg: number): void {
   for (const part of parts) {
-    appendKindSolidShape(builder, part.shape, radialSegments, creaseAngleDeg);
+    const surface = part.materialId ?? (part.look === "glazing" ? GLAZING_SURFACE : undefined);
+    appendKindSolidShape(builder.surface(surface), part.shape, radialSegments, creaseAngleDeg);
   }
 }
 
@@ -700,8 +714,13 @@ function appendPartInstance(
     appendPrism(builder, outline, [], z + b.min[2] - el.curbMm, z + b.min[2]);
   }
 
+  // A part shaped by a mesh file this host hasn't loaded is left out, never written as a box in its place.
+  if (meshFileBodyOf(type.definition) && !meshFileLoaded(type.definition)) {
+    warn(`${el.id}: its mesh file isn't loaded here, so it is left out`);
+    return;
+  }
   const hasModeled = type.definition.model !== undefined;
-  if (hasModeled && partGeometryReady()) {
+  if (hasModeled && partModelReady(type.definition)) {
     const pieces = builder.splitMaterials
       ? partMaterialMeshes(type.definition, el.values, detail)
       : [{ mesh: partMesh(type.definition, el.values, detail), material: undefined }];
@@ -720,7 +739,7 @@ function appendPartInstance(
     return;
   }
 
-  if (hasModeled && !partGeometryReady()) {
+  if (hasModeled && !partModelReady(type.definition)) {
     warn(`${el.id}: the solid geometry engine is not loaded, so "${type.definition.typeName}" was exported from its simplified bounding geometry.`);
   }
   appendResolvedPrimitives(builder, placedGeometry(type, el), radialSegments, toWorld);
@@ -735,7 +754,11 @@ function appendPartTypeDefinition(
   warn: (msg: string) => void,
 ): void {
   const toLocal = (lx: number, ly: number, lz: number): RunPoint => p3(lx, ly, lz);
-  if (el.definition.model !== undefined && partGeometryReady()) {
+  if (meshFileBodyOf(el.definition) && !meshFileLoaded(el.definition)) {
+    warn(`${el.id}: its mesh file isn't loaded here, so it is left out`);
+    return;
+  }
+  if (el.definition.model !== undefined && partModelReady(el.definition)) {
     const pieces = builder.splitMaterials
       ? partMaterialMeshes(el.definition, el.definition.typeValues, detail)
       : [{ mesh: partMesh(el.definition, el.definition.typeValues, detail), material: undefined }];
@@ -744,7 +767,7 @@ function appendPartTypeDefinition(
     }
     return;
   }
-  if (el.definition.model !== undefined && !partGeometryReady()) {
+  if (el.definition.model !== undefined && !partModelReady(el.definition)) {
     warn(`${el.id}: the solid geometry engine is not loaded, so "${el.definition.typeName}" was exported from its simplified bounding geometry.`);
   }
   appendResolvedPrimitives(builder, resolveGeometry(el.definition, el.definition.typeValues), radialSegments, toLocal);
@@ -784,6 +807,12 @@ function defaultMaterialHexForElement(model: ModelState, el: BimElement): { hex:
   }
 }
 
+/** A material the element's part type brings with it (`part.<word>`). */
+function partBodyMaterial(model: ModelState, el: BimElement, ref: string): MaterialDef | null {
+  const type = el.kind === "part_type" ? el : el.kind === "part" ? model.elements[el.typeId] : undefined;
+  return type?.kind === "part_type" ? partOwnMaterial(type.definition, ref) : null;
+}
+
 function partTypeMaterial(model: ModelState, el: BimElement): MaterialDef | null {
   const type = el.kind === "part_type" ? el : el.kind === "part" ? model.elements[el.typeId] : undefined;
   if (type?.kind !== "part_type") return null;
@@ -791,6 +820,21 @@ function partTypeMaterial(model: ModelState, el: BimElement): MaterialDef | null
   const ref = values["material.id"] ?? values.material_id;
   return typeof ref === "string" ? materialIn(model.elements, ref) : null;
 }
+
+/** The surface of see-through class parts that name no material. */
+const GLAZING_SURFACE = "look:glazing";
+
+/** Glass for a pane whose own record isn't see-through (a window's in its painted frame). */
+const GLAZING_MATERIAL: ExportMaterial = {
+  id: GLAZING_SURFACE,
+  name: "Glass",
+  hexColor: "#7ba9c4",
+  baseColorFactor: [...hexToLinearRgb("#7ba9c4"), 0.36],
+  metallicFactor: 0,
+  roughnessFactor: 0.06,
+  doubleSided: false,
+  alphaMode: "BLEND",
+};
 
 function fallbackMaterial(model: ModelState, el: BimElement): ExportMaterial {
   const fallback = defaultMaterialHexForElement(model, el);
@@ -848,14 +892,11 @@ function appendElementGeometry(
   radialSegments: number,
   creaseAngleDeg: number,
   warn: (msg: string) => void,
+  standing?: PhaseStanding,
 ): AppendOutcome {
-  const recordLevelId = "levelId" in el && typeof el.levelId === "string" ? el.levelId : undefined;
-  // Authored walls and beams carry their floor on the line placement, not a
-  // flat levelId. Their body profiles and beam end offsets are floor-relative.
-  const lineLevelId = (el.kind === "wall" || el.kind === "beam") && el.placement?.kind === "line" ? el.placement.levelId : undefined;
-  // A component (furniture on Level 2) stands on its point placement's level.
-  const pointLevelId = el.kind === "component" && el.placement?.kind === "point" ? el.placement.levelId : undefined;
-  const floorMm = levelElevation(model, recordLevelId ?? lineLevelId ?? pointLevelId);
+  // Scope selection and geometry use the same placement, including the wall
+  // of a hosted door or window. Cached partition labels can be stale.
+  const floorMm = levelOf(model.elements, el)?.elevationMm ?? 0;
 
   if (el.kind === "part_type") {
     appendPartTypeDefinition(builder, el, detail, radialSegments, creaseAngleDeg, warn);
@@ -867,9 +908,9 @@ function appendElementGeometry(
   }
 
   if (hasClassSolids()) {
-    const byClass = classSolidsOf(el, { elements: model.elements, floorMm }, activeClassRegistry());
-    if (byClass && byClass.length > 0) {
-      appendClassSolidParts(builder, byClass, radialSegments, creaseAngleDeg);
+    const byClass = classSolidsOf(el, { elements: model.elements, floorMm, ...(standing ? { standing } : {}) }, activeClassRegistry(), "check");
+    if (byClass) {
+      if (byClass.length > 0) appendClassSolidParts(builder, byClass, radialSegments, creaseAngleDeg);
       return "handled";
     }
   }
@@ -893,7 +934,7 @@ function appendElementGeometry(
       const half = el.thickness / 2;
       const height = el.height > 0 ? el.height : DEFAULT_WALL_HEIGHT_MM;
       const profile = wallBodyProfile(el);
-      const blocks = hostSolidBlocks(model.elements, el, height, profile);
+      const blocks = hostSolidBlocks(model.elements, el, height, profile, standing);
       if (blocks && blocks.length > 0) {
         for (const block of blocks) {
           appendPrism(builder, block.outline, [], floorMm + block.z0, floorMm + block.z1, block.tilt0, block.tilt1);
@@ -913,6 +954,8 @@ function appendElementGeometry(
       // The same body printed 3D views draw (`layer-bodies.ts`).
       const body = slabBody(el, elementFloorMm(model, el));
       if (body) appendPrism(builder, body.outline, body.holes, body.z0, body.z1, body.tilt, body.tilt);
+      // Its turned-down edges hang below the underside, so they share no volume with the body above.
+      for (const edge of slabEdgeBodies(el, elementFloorMm(model, el))) appendEdgeThickening(builder, edge);
       return "handled";
     }
     case "ceiling": {
@@ -925,7 +968,7 @@ function appendElementGeometry(
       const span = columnVerticalSpan(model.elements, el, floorMm, DEFAULT_WALL_HEIGHT_MM);
       // A column with its own section is that outline, upright over its span.
       const plan = columnSectionPlan(el);
-      const own = plan ? uprightSectionMesh(plan, span.baseZMm, span.topZMm) : null;
+      const own = plan ? uprightSectionMesh(plan, span.baseZMm, span.topZMm, columnSectionHolePlan(el)) : null;
       if (own) {
         appendKindSolidShape(builder, { form: "mesh", ...own, category: "structure", role: BUILDING_ROLE }, radialSegments, creaseAngleDeg);
         return "handled";
@@ -942,7 +985,7 @@ function appendElementGeometry(
     }
     case "beam": {
       // A beam with its own section is that outline swept along its line.
-      const own = beamSectionMesh(el, floorMm);
+      const own = beamSectionMesh(el, floorMm) ?? rolledBeamMesh(el, { elements: model.elements, floorMm });
       if (own) {
         appendKindSolidShape(builder, { form: "mesh", ...own, category: "structure", role: BUILDING_ROLE }, radialSegments, creaseAngleDeg);
         return "handled";
@@ -1094,7 +1137,7 @@ function selectElementsForScope(model: ModelState, scope: ExportScope, warn: (ms
       return [];
     }
     return elementValues(model.elements)
-      .filter((el) => !("deleted" in el && el.deleted) && el.kind !== "part_type" && elementLevelId(model, el) === scope.levelId)
+      .filter((el) => !("deleted" in el && el.deleted) && el.kind !== "part_type" && levelOf(model.elements, el)?.id === scope.levelId)
       .sort((a, b) => a.id.localeCompare(b.id));
   }
   return elementValues(model.elements)
@@ -1141,8 +1184,10 @@ function extractExportSceneInScope(model: ModelState, scope: ExportScope, option
   const materials: ExportMaterial[] = [];
 
   const getMaterialIndex = (el: BimElement, ref?: string): number => {
-    const mat = (ref ? materialIn(model.elements, ref) : null) ?? resolveElementSurfaceMaterial(model, el) ?? partTypeMaterial(model, el);
-    const fallback = mat ? undefined : fallbackMaterial(model, el);
+    const own = (ref ? (partBodyMaterial(model, el, ref) ?? materialIn(model.elements, ref)) : null) ?? resolveElementSurfaceMaterial(model, el) ?? partTypeMaterial(model, el);
+    const pane = ref === GLAZING_SURFACE && clamp01(own?.opacity ?? 1, 1) >= 0.99;
+    const mat = pane ? null : own;
+    const fallback = mat ? undefined : pane ? GLAZING_MATERIAL : fallbackMaterial(model, el);
     const id = mat ? `mat:${mat.id}` : fallback!.id;
     const existing = materialMap.get(id);
     if (existing !== undefined) return existing;
@@ -1179,10 +1224,13 @@ function extractExportSceneInScope(model: ModelState, scope: ExportScope, option
   let maxY = -Infinity;
   let maxZ = -Infinity;
 
+  const view = scope.kind === "view" ? model.elements[scope.viewId] : undefined;
+  const standing = view?.kind === "view" ? organizationStanding(model, view) : undefined;
   for (const el of selected) {
-    const split = options.separatePartMaterials === true && (el.kind === "part" || el.kind === "part_type") && !instanceMaterial(model, el);
+    const oneFinish = (el.kind === "part" || el.kind === "part_type") && instanceMaterial(model, el) !== null;
+    const split = options.separatePartMaterials === true && !oneFinish;
     const builder = new MeshBuilder(split);
-    const outcome = appendElementGeometry(builder, model, el, detail, radialSegments, creaseAngleDeg, warn);
+    const outcome = appendElementGeometry(builder, model, el, detail, radialSegments, creaseAngleDeg, warn, standing);
     const built = builder.build(ref => getMaterialIndex(el, ref));
     if (!built) {
       if (outcome === "planned") {

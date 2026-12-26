@@ -1,10 +1,12 @@
 import {
+  ForkHistoryError,
   MODEL_SETTINGS_DISCIPLINE,
   MODEL_SETTINGS_MERGE_ID,
   approvalEvaluator,
   coveringResponsibilities,
   disciplineLabel,
   elementsOfKind,
+  isLiveElement,
   mergeDependencies,
   mergeElementName,
   mergeParts,
@@ -16,6 +18,7 @@ import {
   planLanding,
   threeWayMerge,
   threeWayMergeSettings,
+  timedWork,
   topologyConnections,
   type ApprovalRule,
   type BimElement,
@@ -34,7 +37,7 @@ import {
 import {
   netConnectionChanges,
 } from "@permitzip/bim-kernel/lineages";
-import type { HistoryReader } from "../branches/history";
+import { targetSinceFork, type HistoryReader, type MergeFork } from "../branches/history";
 import { MERGE_WORDS, type LandedPart, type MergePreview, type PreviewPart, type WaitingPart } from "./messages";
 
 /**
@@ -54,6 +57,12 @@ export interface MergeSides {
   readonly branchHistory: HistoryReader;
   /** The branch head, for coverage (classes, systems) and its topology. */
   readonly branchHead: ModelState;
+  /**
+   * Set when the branch's parent already merged into the target (`mainHistory`
+   * is then the target's line, not the parent's): the base is the branch's own
+   * line at its base revision, and the target's changes are read since `targetPin`.
+   */
+  readonly fork?: MergeFork;
 }
 
 export interface ApprovalSnapshot {
@@ -65,6 +74,9 @@ export interface ApprovalSnapshot {
 
 /** What the host knows about one proposal, read as the person. */
 export interface ProposalSnapshot extends ApprovalSnapshot {
+  /** Bound by the host to this reviewed proposal and authenticated person.
+   * Never a merge message field. Absent for proposer-only hosts. */
+  readonly authorizedMergerId?: string;
   readonly proposal: { readonly id: string; readonly baseModelId: string; readonly branchId: string; readonly status: string; readonly proposedBy: string };
 }
 
@@ -90,7 +102,7 @@ export interface MainLander {
     readonly settings?: ModelSettings;
     /** Main's head the merge was computed on: a later change on Main to what this part writes refuses it. */
     readonly mainHead?: number;
-    /** Branch-to-branch merges (#1339): the source's head this landing carries, recorded on the landing so the next merge starts from it. */
+    /** Source head used to compute this landing, including partial merges. */
     readonly sourceRevision?: number;
   }): Promise<{ readonly ok: true; readonly revision: number } | { readonly ok: false; readonly message: string }>;
 }
@@ -151,6 +163,15 @@ async function resolveSettings(
   return fallbackSettings(mainChanges, branchChanges, sides.branchHead.settings);
 }
 
+/** Settings at a fork across a merged parent: the branch line's at its base, the target's at its head. */
+async function forkSettings(sides: MergeSides, base: number, mainHead: number): Promise<{ readonly baseSettings: ModelSettings; readonly mainSettings: ModelSettings }> {
+  const baseAt = sides.branchHistory.settingsAt;
+  const mainAt = sides.mainHistory.settingsAt;
+  if (!baseAt || !mainAt) throw new ForkHistoryError("This model server can't read model settings at a past revision yet.");
+  const [baseSettings, mainSettings] = await Promise.all([baseAt(base), mainAt(mainHead)]);
+  return { baseSettings, mainSettings };
+}
+
 export interface ComputedMerge {
   readonly preview: MergePreview;
   /** Each part's digest now, from the held model. */
@@ -162,6 +183,8 @@ export interface ComputedMerge {
   readonly connections: { readonly add: readonly Connection[]; readonly remove: readonly Connection[] };
   readonly branchChanges: readonly Changeset[];
   readonly deps: ReadonlyMap<ElementId, readonly ElementId[]>;
+  /** Main's record of a changed element, for naming one the branch removed. */
+  readonly onMain: (id: ElementId) => BimElement | null;
   readonly conflicts: MergePreview["conflicts"];
 }
 
@@ -169,17 +192,36 @@ export interface ComputedMerge {
 export async function computeMerge(sides: MergeSides, snapshot: ApprovalSnapshot): Promise<ComputedMerge> {
   const base = sides.branch.baseRevision;
   const [mainHead, branchHead] = await Promise.all([sides.mainHistory.headRevision(), sides.branchHistory.headRevision()]);
-  const [mainChanges, branchChanges] = await Promise.all([sides.mainHistory.changesBetween(base, mainHead), sides.branchHistory.changesBetween(base, branchHead)]);
+  const fork = sides.fork ? await targetSinceFork({ fork: sides.fork, base, line: sides.branchHistory, target: sides.mainHistory, targetHead: mainHead }) : null;
+  const [mainChanges, branchChanges] = await Promise.all([fork ? fork.targetChanges : sides.mainHistory.changesBetween(base, mainHead), sides.branchHistory.changesBetween(base, branchHead)]);
   const onBranch = touchedIds(branchChanges);
-  const onMain = new Set(touchedIds(mainChanges));
+  const onMain = fork ? fork.touched : new Set(touchedIds(mainChanges));
   const both = [...new Set<ElementId>([...onBranch, ...onMain])];
-  const [atBase, atMain, atBranch, { baseSettings, mainSettings }] = await Promise.all([
-    sides.mainHistory.elementsAt(base, both),
+  // Across a merged parent the base is the branch's own line at its base revision, not the target's.
+  const baseLine = fork ? sides.branchHistory : sides.mainHistory;
+  const [atBase, atMain, atBranch, settings] = await Promise.all([
+    baseLine.elementsAt(base, both),
     sides.mainHistory.elementsAt(mainHead, both),
     sides.branchHistory.elementsAt(branchHead, onBranch),
-    resolveSettings(sides, base, mainHead, mainChanges, branchChanges),
+    fork ? forkSettings(sides, base, mainHead) : resolveSettings(sides, base, mainHead, mainChanges, branchChanges),
   ]);
-  const read = (rec: Record<string, BimElement | null>) => (id: ElementId) => rec[id] ?? null;
+  return timedWork("compare a branch with its parent", both.length, () =>
+    mergeOf(sides, snapshot, { base, mainHead, branchHead, fork, mainChanges, branchChanges, onBranch, onMain, both, atBase, atMain, atBranch, ...settings }));
+}
+
+type Records = Record<string, BimElement | null>;
+
+/** The comparison itself, in one piece, from what both histories answered. */
+function mergeOf(sides: MergeSides, snapshot: ApprovalSnapshot, held: {
+  readonly base: number; readonly mainHead: number; readonly branchHead: number;
+  readonly fork: Awaited<ReturnType<typeof targetSinceFork>> | null;
+  readonly mainChanges: readonly Changeset[]; readonly branchChanges: readonly Changeset[];
+  readonly onBranch: ElementId[]; readonly onMain: ReadonlySet<ElementId>; readonly both: readonly ElementId[];
+  readonly atBase: Records; readonly atMain: Records; readonly atBranch: Records;
+  readonly baseSettings: ModelSettings; readonly mainSettings: ModelSettings;
+}): ComputedMerge {
+  const { base, mainHead, branchHead, fork, mainChanges, branchChanges, onBranch, onMain, both, atBase, atMain, atBranch, baseSettings, mainSettings } = held;
+  const read = (rec: Records) => (id: ElementId) => rec[id] ?? null;
   // Unchanged ids have the same value in both heads. Use the held branch
   // kind index for those only, and Main's exact history for every touched id.
   const docs: BimElement[] = [];
@@ -197,7 +239,7 @@ export async function computeMerge(sides: MergeSides, snapshot: ApprovalSnapshot
     }
   }
   const merged = threeWayMerge(read(atBase), read(atMain), read(atBranch), onBranch, onMain, {
-    branch: netConnectionChanges(branchChanges, base, branchHead), main: netConnectionChanges(mainChanges, base, mainHead),
+    branch: netConnectionChanges(branchChanges, base, branchHead), main: fork ? fork.connections : netConnectionChanges(mainChanges, base, mainHead),
   }, docs);
   const branchSettings = sides.branchHead.settings;
   const settingsMerged = threeWayMergeSettings(baseSettings, mainSettings, branchSettings);
@@ -252,8 +294,19 @@ export async function computeMerge(sides: MergeSides, snapshot: ApprovalSnapshot
       ...(suggested ? { suggestedScope: suggested.scope, suggestedScopeWords: suggested.words } : {}),
     };
   });
+  // Deleted openings have no record at the branch head. Only the comparison
+  // knows the old host. Reuse its pinned base, including across a merged parent.
+  const removedOpeningHosts = new Set<string>();
+  for (const part of elementParts) {
+    for (const id of part.elementIds) {
+      const before = atBase[id];
+      if (before?.kind !== "opening" || isLiveElement(atBranch[id] ?? undefined)) continue;
+      const host = sides.branchHead.elements[before.hostId];
+      if (isLiveElement(host)) removedOpeningHosts.add(before.hostId);
+    }
+  }
   const records = new Map<ElementId, BimElement | null>(merged.writes.map((w) => [w.elementId, w.record]));
-  const deps = mergeDependencies(records, { connectionsOf: topologyConnections(sides.branchHead) });
+  const deps = mergeDependencies(records, { connectionsOf: topologyConnections(sides.branchHead), targetOf: read(atMain) });
   return {
     preview: {
       branchId: sides.branch.branchId,
@@ -262,6 +315,7 @@ export async function computeMerge(sides: MergeSides, snapshot: ApprovalSnapshot
       branchHead,
       mainHead,
       parts: previewParts,
+      ...(removedOpeningHosts.size ? { removedOpeningHostIds: [...removedOpeningHosts].sort() } : {}),
       conflicts: allConflicts,
       alreadyOnMain: merged.alreadyOnMain.length + settingsMerged.alreadyOnMainKeys.length,
       ...(settingsMerged.changedKeys.length > 0
@@ -280,6 +334,7 @@ export async function computeMerge(sides: MergeSides, snapshot: ApprovalSnapshot
     connections: { add: merged.addConnections, remove: merged.removeConnections },
     branchChanges,
     deps,
+    onMain: read(atMain),
     conflicts: allConflicts,
   };
 }
@@ -314,17 +369,21 @@ export async function applyMerge(
   const snapshot = await source.proposalFor({ userId: who.userId, token: who.token, proposalId });
   if (snapshot === null) return { ok: false, message: MERGE_WORDS.wrongProposal };
   if ("error" in snapshot) return { ok: false, message: snapshot.error };
-  if (snapshot.proposal.branchId !== sides.branch.branchId || snapshot.proposal.baseModelId !== sides.branch.baseModelId) return { ok: false, message: MERGE_WORDS.wrongProposal };
+  if (snapshot.proposal.id !== proposalId || snapshot.proposal.branchId !== sides.branch.branchId ||
+      snapshot.proposal.baseModelId !== sides.branch.baseModelId) return { ok: false, message: MERGE_WORDS.wrongProposal };
   if (snapshot.proposal.status !== "open" && snapshot.proposal.status !== "partly_merged") return { ok: false, message: MERGE_WORDS.proposalClosed };
-  if (snapshot.proposal.proposedBy !== who.userId) return { ok: false, message: MERGE_WORDS.notProposer };
+  const delegated = snapshot.proposal.proposedBy !== who.userId;
+  if (delegated && snapshot.authorizedMergerId !== who.userId) return { ok: false, message: MERGE_WORDS.notProposer };
 
   const computed = await computeMerge(sides, snapshot);
   // An approval counts only for the digest of the part as the model holds it now (product decision, answer 2).
   const evaluator = approvalEvaluator(computed.parts, { ...snapshot, ruleFor: ruleReader(snapshot.rules), changedSince: () => new Set(), digestOf: computed.digestOf });
   const labels = (d: string) => disciplineLabel(d);
-  const name = (id: ElementId) => (id === MODEL_SETTINGS_MERGE_ID ? "Model settings" : mergeElementName(computed.writes.get(id)?.record ?? null, id));
+  const name = (id: ElementId) => (id === MODEL_SETTINGS_MERGE_ID ? "Model settings" : mergeElementName(computed.writes.get(id)?.record ?? computed.onMain(id), id));
   const plan = planLanding(computed.parts, evaluator.gate, computed.deps, computed.conflicts, { label: labels, name });
   const waiting: WaitingPart[] = plan.verdicts.filter((v) => !v.lands).map((v) => ({ discipline: v.part.discipline, words: v.words ?? "Waiting" }));
+  // Only the author can choose to land a subset of approved parts.
+  if (delegated && waiting.length) return { ok: false, message: MERGE_WORDS.waitingForReview };
   if (plan.landingGroups.length === 0) return { ok: true, landed: [], waiting: waiting.length > 0 ? waiting : [{ discipline: "", words: MERGE_WORDS.nothingToLand }], allLanded: false };
 
   const landed: LandedPart[] = [];
@@ -364,6 +423,7 @@ export async function applyMerge(
       ...(group.disciplines.length > 1 ? { disciplines: group.disciplines } : {}),
       ...(settingsToLand ? { settings: settingsToLand } : {}),
       mainHead: computed.preview.mainHead,
+      sourceRevision: computed.preview.branchHead,
     });
     if (!result.ok) {
       group.elementIds.forEach((id) => failed.add(id));

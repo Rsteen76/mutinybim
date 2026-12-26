@@ -1,14 +1,16 @@
-import type { BimElement, Component, ElementKind, ModelState, Vec2 } from "@permitzip/bim-kernel";
+import { recordsOfKinds, type BimElement, type Component, type ElementKind, type ModelState, type Vec2 } from "@permitzip/bim-kernel";
 import type { PackReadScope } from "@permitzip/bim-kernel/packs";
 import type { Aabb, PairMeasure } from "../geometry/convex";
 import { isKnownRulePack, type Finding, type LintConfig, type LinkedModelIndex, type LinkedRef, type RulePack, type Ruleset, type Severity } from "../types";
 import type { BodyRecord, IndexState, Surface } from "../index-state";
+import type { Steps } from "../turns";
 
 /**
  * Rules are data plus a small pure function. A new rule is one file (or a
  * few lines in its pack), one line in RULES, and a golden test that fires
  * and one near miss that doesn't. Rules never edit the model and never
- * rank: they report what a deterministic test found.
+ * rank: they report what a deterministic test found. A rule that catches an
+ * error says so with `emitNotChecked`: finding nothing reads as a pass.
  */
 
 export type RuleScope =
@@ -88,6 +90,8 @@ export interface RuleContext {
 }
 
 export interface AvailabilityContext {
+  /** A before/after comparison with explicit pair subjects, rather than a catalog or full scan. */
+  readonly scopedEdit?: boolean;
   readonly model: ModelState;
   /** Linked inputs in scope for this run. Empty when include_linked is false. */
   readonly linked: readonly LinkedModelIndex[];
@@ -108,11 +112,15 @@ export interface RuleDef {
   readonly coordinationGroup?: "junctions" | "structure" | "door_clearance";
   /** The rule reports solids that overlap, so a check for hard clashes (`types: ["hard"]`) runs it too. */
   readonly hardClash?: boolean;
+  /** A cheap element rule to run on touched parts during script preview, even without a requested clash report. */
+  readonly previewOnPlacement?: boolean;
   readonly severity: Severity;
   /** Plain words: what it flags. */
   readonly title: string;
   readonly scope: RuleScope;
   readonly kinds?: readonly LintElementKind[];
+  /** Narrow a document kind before dispatch, so coverage counts only documents this rule can check. */
+  documentTarget?(model: ModelState, element: BimElement): boolean;
   /**
    * Other kinds the rule reads (a column rule that reads the footing under
    * it). When an edit changes one, the rule re-runs on every element it
@@ -162,9 +170,53 @@ export interface RuleDef {
    * follow ("plumbing.getCodeRules(ctx).venting"). Listed with the rule.
    */
   readonly limits?: string;
+  /**
+   * Elements of its kinds the rule can't judge, because the model doesn't say enough about them. They are counted
+   * beside the findings (`ruleNotChecked`), so finding nothing on them isn't read as a pass.
+   */
+  readonly notChecked?: {
+    skips(model: ModelState, el: BimElement): boolean;
+    /** Plain words: how many it skipped, why, and what to set. */
+    words(count: number): string;
+  };
   /** Null when it can run on this model; else why it can't yet (shown as "not available"). */
   available?(ctx: AvailabilityContext): string | null;
+  /** The slow reads `run` makes, in small steps that keep their answers for it. A run in turns pauses between them. */
+  prepare?(ctx: RuleContext, el: BimElement): Steps<unknown>;
   run(ctx: RuleContext, el: BimElement): void;
+  /** Runs once in a check of the whole model, for what no element of ours can speak for (a linked model's own elements). An edit's check skips it. */
+  runOnModel?(ctx: RuleContext): void;
+}
+
+/** A rule that inherits metadata from its subject's named type only needs
+ * that record. Untyped instances need none. Keep missing reads distinct
+ * from a missing type in a complete catalogue. */
+export function elementTypeReadIssue(rule: string, kind: LintElementKind): NonNullable<RuleDef["partialReadIssue"]> {
+  return (model, subject, scope) => {
+    if (subject.kind === kind && "typeId" in subject && typeof subject.typeId === "string"
+      && subject.typeId && !model.elements[subject.typeId] && !scope.holdsAll("element_type")) {
+      return `To run ${rule}, include ${kind} type "${subject.typeId}" in reads.ids or add element_type to reads.kinds.`;
+    }
+    return null;
+  };
+}
+
+/** What a rule skipped because the model doesn't say enough. */
+export interface RuleNotChecked {
+  readonly rule: string;
+  readonly count: number;
+  readonly message: string;
+  /** Up to 20 of them. */
+  readonly elementIds: readonly string[];
+}
+
+/** What `rule` can't judge on this model (of the elements `within` accepts), or null when it skips nothing. */
+export function ruleNotChecked(rule: RuleDef, model: ModelState, within: (el: BimElement) => boolean = () => true): RuleNotChecked | null {
+  const { notChecked } = rule;
+  if (!notChecked) return null;
+  const ids: string[] = [];
+  for (const el of recordsOfKinds(model.elements, rule.kinds ?? [])) if (within(el) && notChecked.skips(model, el)) ids.push(el.id);
+  return ids.length === 0 ? null : { rule: rule.id, count: ids.length, message: notChecked.words(ids.length), elementIds: ids.slice(0, 20) };
 }
 
 /** Which packs each ruleset runs. */
@@ -457,6 +509,7 @@ export function rulesFor(rules: readonly RuleDef[], config: ExtensibleRuleConfig
       ...r,
       ...(severityOverride ? { severity: severityOverride } : {}),
       run: (ctx, el) => r.run(contextFor(ctx), el),
+      ...(r.runOnModel ? { runOnModel: (ctx: RuleContext) => r.runOnModel?.(contextFor(ctx)) } : {}),
     });
   }
   return out;

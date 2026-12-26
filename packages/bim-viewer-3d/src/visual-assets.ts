@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { isMaterial, isMesh, isTexture } from "./scene-objects";
 import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { KTX2Loader } from "three/examples/jsm/loaders/KTX2Loader.js";
@@ -65,6 +66,10 @@ const DATA_GLB_PREFIX = "data:model/gltf-binary;base64,";
 const DATA_GLTF_PREFIX = "data:model/gltf+json;base64,";
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_DECODE = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64_ALPHABET.length; i++) {
+  BASE64_DECODE[BASE64_ALPHABET.charCodeAt(i)] = i;
+}
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -431,8 +436,9 @@ function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
   let buffer = 0;
   let bits = 0;
   for (let i = 0; i < clean.length; i++) {
-    const code = BASE64_ALPHABET.indexOf(clean[i] ?? "");
-    if (code < 0) continue;
+    const character = clean.charCodeAt(i);
+    const code = BASE64_DECODE[character];
+    if (code === undefined || code < 0) continue;
     buffer = (buffer << 6) | code;
     bits += 6;
     if (bits >= 8) {
@@ -478,10 +484,9 @@ function disposeMaterialWithTextures(
   material: THREE.Material,
   disposedTextures: Set<THREE.Texture>,
 ): void {
-  const record = material as unknown as Record<string, unknown>;
   for (const slot of MATERIAL_TEXTURE_SLOTS) {
-    const tex = record[slot];
-    if (tex instanceof THREE.Texture && !disposedTextures.has(tex)) {
+    const tex: unknown = Reflect.get(material, slot);
+    if (isTexture(tex) && !disposedTextures.has(tex)) {
       disposedTextures.add(tex);
       tex.dispose();
     }
@@ -495,14 +500,14 @@ function disposeSceneResources(scene: THREE.Object3D): void {
   const disposedTextures = new Set<THREE.Texture>();
 
   scene.traverse((obj) => {
-    if (obj instanceof THREE.Mesh) {
+    if (isMesh(obj)) {
       if (!disposedGeos.has(obj.geometry)) {
         disposedGeos.add(obj.geometry);
         obj.geometry.dispose();
       }
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const mat of mats) {
-        if (mat instanceof THREE.Material && !disposedMats.has(mat)) {
+        if (isMaterial(mat) && !disposedMats.has(mat)) {
           disposedMats.add(mat);
           disposeMaterialWithTextures(mat, disposedTextures);
         }
@@ -544,7 +549,7 @@ function attachClonedAsset(
   const clone = prototypeScene.clone(true);
   clone.traverse((obj) => {
     obj.userData.elementId = elementId;
-    if (obj instanceof THREE.Mesh) {
+    if (isMesh(obj)) {
       obj.castShadow = true;
       obj.receiveShadow = true;
       if (overrideMaterial) {

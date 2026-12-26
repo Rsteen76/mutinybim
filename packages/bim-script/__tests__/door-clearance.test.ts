@@ -17,7 +17,7 @@ const EXT = "architecture.exterior_door_landing";
 const RULES = [RULE, EXT];
 const IN = 25.4;
 const FT = 304.8;
-const READS = { levels: true, linked: true, kinds: ["wall", "opening", "element_type", "part", "part_type", "run_segment", "run_fitting", "mep_system", "component"] };
+const READS = { levels: true, linked: true, kinds: ["wall", "opening", "element_type", "beam", "part", "part_type", "run_segment", "run_fitting", "mep_system", "component"] };
 
 function baseModel(): ModelState {
   const level = { id: "L1", version: 1, authoredRev: {}, kind: "level", name: "Level 1", elevationMm: 0 } as unknown as BimElement;
@@ -138,6 +138,135 @@ const on = (fs: readonly Finding[], id: string) => fs.filter((f) => f.elementIds
 describe("door clearance: MEP and components in a door's swing or landing", () => {
   beforeAll(() => installFirstPartyAddOns());
 
+  it.each(["solid", "opening", "low", "short", "removed", "exterior", "arc"])("identifies a wall only across a full landing (%s)", async (partition) => {
+    const script = defineScript({
+      kind: "layout", reads: READS, parameters: {},
+      run(ctx) {
+        const level = "L1";
+        const exterior = partition === "exterior";
+        const at = (x: number, y: number) => exterior ? { x: units.in(-y), y: units.in(x) } : { x: units.in(x), y: units.in(y) };
+        const host = building.wall(ctx, { level, from: at(0, 0), to: at(144, 0), thickness: units.in(6), height: units.ft(9) });
+        const door = building.door(ctx, { wall: host, along: units.ft(6), width: units.in(36), height: units.in(80), swing: "inward", external: exterior });
+        // The partition on the non-swing side starts 24 inches from the host face.
+        const wall = building.wall(ctx, {
+          level, from: at(partition === "short" ? 85 : 144, -29), to: at(0, -29),
+          thickness: units.in(4), height: units.ft(partition === "low" ? 4 : 9),
+        });
+        // The chord is between the door and the far pipe, but the arc bows 18 inches beyond it at midspan.
+        if (partition === "arc") ctx.edit({
+          type: "set_element_placement", elementId: wall,
+          placement: {
+            kind: "path", levelId: level, start: { x: 144 * IN, y: -29 * IN },
+            segments: [{ kind: "arc", to: { x: 0, y: -29 * IN }, bulge: -0.25 }], offsetMm: 0, lateral: "center",
+          },
+        });
+        if (partition === "opening") building.wallOpening(ctx, { wall, along: units.ft(6), width: units.in(36), height: units.in(80), sill: units.in(0) });
+        if (partition === "removed") ctx.edit({ type: "set_element_phases", ids: [wall], phaseCreated: "phase-existing", phaseDemolished: "phase-new" });
+        const stack = (id: string, y: number) => routes.along(ctx, {
+          id, level, domain: "pipe", size: pipe, system: SAN, height: units.in(0),
+          points: [{ ...at(72, y), height: units.in(0) }, { ...at(72, y), height: units.ft(8) }],
+        }).segment(1);
+        const behind = stack("far", -36);
+        const front = stack("near", -16);
+        const hits = checks.doorClearance(ctx);
+        expect(on(hits, door)).toHaveLength(2);
+        expect(on(hits, front)[0]?.message).toContain("is in its landing");
+        const far = on(hits, behind)[0]!;
+        expect(far.rule).toBe(exterior ? EXT : RULE);
+        expect(far.severity).toBe(exterior ? "error" : "warning");
+        expect(far.elementIds).toHaveLength(2);
+        const divided = partition === "solid" || exterior;
+        expect(far.message).toContain(divided ? "beyond a wall" : "is in its landing");
+        expect(far.fix?.hint).toContain(divided ? "clear depth" : "Move it");
+        const ibc = checks.clashes(ctx, { types: ["door_clearance"], scope: "all", ruleParams: { [far.rule]: { code_basis: "IBC 1010.1.5" } } });
+        expect(on(ibc, behind)[0]?.id).toBe(far.id);
+        expect(on(ibc, behind)[0]?.message).toContain("44 in.");
+      },
+    });
+    const slice = modelSliceSchema.parse(sliceModel(baseModel(), script.manifest.reads, [], SERVER_FEATURES));
+    const output = await runScript(script, { slice, values: {}, scriptHash: "door-landing-wall" });
+    if (output.kind !== "edits") throw new Error(`script stopped: ${JSON.stringify(output)}`);
+  });
+
+  it("checks rotated landings and tall swings at the hosted sill, excluding beams removed before the door", async () => {
+    const script = defineScript({
+      kind: "layout", reads: READS, parameters: {},
+      run(ctx) {
+        const level = "L1";
+        // Local +x points north. The beam at y = 15 in. crosses the leaf, the one at -15 in. only the landing.
+        const at = (x: number, y: number) => ({ x: units.in(600 - y), y: units.in(240 + x) });
+        const wall = building.wall(ctx, {
+          level, from: at(0, 0), to: at(144, 0), thickness: units.in(6), height: units.ft(10), base: { offset: units.in(8) },
+        });
+        const door = building.door(ctx, {
+          wall, along: units.ft(6), width: units.in(36), height: units.in(96), sill: units.in(4),
+          swing: "inward", hinge: "left", external: true,
+        });
+        const beam = (id: string, y: number, top: number) => building.beam(ctx, {
+          level, id, from: at(30, y), to: at(114, y), width: units.in(4), depth: units.in(4), baseOffset: units.in(top),
+        });
+        // Sill = 12 in., landing headroom plane = 92 in., leaf head = 108 in.
+        beam("below", -15, 10);
+        beam("landing", -15, 95);
+        beam("above-landing", -15, 98);
+        beam("leaf-only", 15, 111);
+        beam("clear", 15, 114);
+        const old = beam("removed", -15, 48);
+        const temp = beam("temporary", -15, 60);
+        ctx.edit({ type: "set_element_phases", ids: [old], phaseCreated: "phase-existing", phaseDemolished: "phase-new" });
+        ctx.edit({ type: "set_element_phases", ids: [temp], phaseCreated: "phase-new", phaseDemolished: "phase-new" });
+        const hits = checks.doorClearance(ctx);
+        expect(on(hits, "removed")).toEqual([]);
+        expect(on(hits, "temporary")).toHaveLength(1);
+        expect(on(hits, "landing")).toEqual([expect.objectContaining({ rule: EXT, at: expect.objectContaining({ z_ft: expect.closeTo(1, 2) }) })]);
+        expect(on(hits, "leaf-only")).toEqual([expect.objectContaining({ rule: RULE, message: expect.stringContaining("leaf swing below the head") })]);
+        expect(on(hits, door)).toHaveLength(3);
+        expect(checks.clashes(ctx, { types: ["door_clearance"], scope: "all" }).map((f) => f.id).sort()).toEqual(hits.map((f) => f.id).sort());
+      },
+    });
+    const slice = modelSliceSchema.parse(sliceModel(baseModel(), script.manifest.reads, [], SERVER_FEATURES));
+    const output = await runScript(script, { slice, values: {}, scriptHash: "door-clearance-rotated" });
+    if (output.kind !== "edits") throw new Error(JSON.stringify(output));
+  });
+
+  it("checks the actual beam body against native and linked door landings", async () => {
+    const script = defineScript({
+      kind: "layout", reads: READS, parameters: {},
+      run(ctx) {
+        const level = "L1";
+        const at = (x: number, y: number) => ({ x: units.in(x), y: units.in(y) });
+        const wall = building.wall(ctx, { level, from: at(0, 0), to: at(144, 0), thickness: units.in(6), height: units.ft(10) });
+        const door = building.door(ctx, { wall, along: units.ft(6), width: units.in(36), height: units.in(80), external: true });
+        const beam = (id: string, x0: number, x1: number, z0: number, z1 = z0) => building.beam(ctx, {
+          level, id, from: at(x0, -21), to: at(x1, -21), width: units.in(4), depth: units.in(4),
+          startOffset: units.in(z0), endOffset: units.in(z1),
+        });
+        beam("girt", 30, 114, 36);
+        beam("linked-girt", 200, 280, 36);
+        beam("header", 30, 114, 88);
+        beam("jamb", 93, 114, 36); // 18 in. half width plus the 3 in. jamb allowance
+        // At the landing's left edge (51 in.), the underside is already over 80 in.
+        beam("rising", 0, 120, 65, 125);
+        beam("descending", 0, 120, 125, 65);
+        const hits = checks.doorClearance(ctx);
+        const grouped = checks.clashes(ctx, { types: ["door_clearance"], scope: "all" });
+        const native = checks.doorClearance(ctx, { includeLinked: false });
+        expect(grouped.map(f => f.id).sort()).toEqual(hits.map(f => f.id).sort());
+        expect(hits).toHaveLength(3);
+        expect(native).toHaveLength(2);
+        for (const id of ["girt", "descending"]) {
+          expect(on(native, id)).toEqual([expect.objectContaining({ rule: EXT, severity: "error", elementIds: expect.arrayContaining([door, id]) })]);
+        }
+        expect(on(hits, "linked-girt")).toEqual([expect.objectContaining({
+          rule: RULE, severity: "warning", linked: [expect.objectContaining({ globalId: "ifc-door-entry" })],
+        })]);
+      },
+    });
+    const slice = modelSliceSchema.parse(sliceModel(baseModel(), script.manifest.reads, [], SERVER_FEATURES, {}, { linkedSources: LINKED }));
+    const output = await runScript(script, { slice, values: {}, scriptHash: "door-clearance-beam" });
+    if (output.kind !== "edits") throw new Error(JSON.stringify(output));
+  });
+
   it("flags the drain stack in front of the exterior door as an error, citing the code basis, where the hard clash check passes", async () => {
     const r = await run();
     const stack = on(r.found, r.ids.stack1!);
@@ -207,6 +336,7 @@ describe("door clearance: MEP and components in a door's swing or landing", () =
   it("is found in the reference from the words a person would use", () => {
     const top = (query: string) => searchReference(query).slice(0, 5).map((h) => `${h.kind}:${h.name}`);
     expect(top("pipe in front of door")).toEqual(expect.arrayContaining(["function:checks.doorClearance"]));
+    expect(top("girt blocking door")).toEqual(expect.arrayContaining(["function:checks.doorClearance"]));
     expect(top("door landing clearance IRC R311.3")).toEqual(expect.arrayContaining(["function:checks.doorClearance"]));
     expect(top("washer box blocking exterior door")).toEqual(expect.arrayContaining(["example:door-clearance-mep"]));
   });

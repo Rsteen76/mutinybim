@@ -15,12 +15,25 @@ type Elements = Readonly<Record<string, BimElement>>;
 
 /** Sill height above the host's base, mm (instance, else its type). Absent: 0 for a door, 900 for a window or anything else. */
 export const OPENING_SILL_KEY = "opening.sill_mm";
+
+/** The opening types that are a plain hole, nothing in it and no glass: light and air pass through as through air. */
+export const PLAIN_OPENING_TYPES: readonly string[] = ["opening", "cased_opening"];
 export const OPENING_SHAPE_KEY = "opening.shape";
 const DEFAULT_SILL_MM = 900;
 
 /** The line a host is drawn on, from its join row: any line-placed kind with joins can host an opening. */
 export function hostLineOf(host: BimElement, elements: Elements): { readonly start: Vec2; readonly end: Vec2; readonly widthMm: number } | null {
   return lineJoinRow(host.kind)?.line(host, elements) ?? null;
+}
+
+/** Which way an opening runs in plan, one jamb to the other: along its host, or east when the host has no line. */
+export function openingDirection(el: Pick<Opening, "hostId">, elements: Elements): Vec2 {
+  const host = elements[el.hostId];
+  const line = host ? hostLineOf(host, elements) : null;
+  const dx = line ? line.end.x - line.start.x : 0;
+  const dy = line ? line.end.y - line.start.y : 0;
+  const length = Math.hypot(dx, dy);
+  return length > 1e-6 ? { x: dx / length, y: dy / length } : { x: 1, y: 0 };
 }
 
 type OpeningSource = { readonly kind: string; readonly openingType: string; readonly typeId?: string; readonly values?: Readonly<Record<string, unknown>> };
@@ -101,7 +114,7 @@ function cutMm(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
 }
 
-function roundOpening(el: OpeningSource, elements: Elements): boolean {
+export function roundOpening(el: OpeningSource, elements: Elements): boolean {
   return el.openingType === "opening" && elementTypeValue(elements, el as BimElement, OPENING_SHAPE_KEY) === "round";
 }
 

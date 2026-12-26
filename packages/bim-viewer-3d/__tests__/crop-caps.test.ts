@@ -7,6 +7,7 @@ import { firstKeptHit } from "../src/crop-box";
 import { batchMeshSolids, type MeshBatch } from "../src/mesh-batches";
 import { DEFAULT_ELEVATIONS, type Solid } from "../src/native-geometry";
 import { prismsSolid } from "../src/prism-mesh";
+import { IdlePace } from "../src/idle-pace";
 import { ModelViewer3D } from "../src/viewer";
 import { PlanarReflectionController } from "../src/planar-reflections";
 
@@ -87,7 +88,7 @@ it("refreshes all replaced fallback cuts just once before rendering the next fra
     controls: { update: noop }, stepWalk: noop, camera: () => camera, size: () => ({ width: 800, height: 600 }),
     origin: { visible: false }, originAxes: {}, cropOutline: { set: noop, object: { visible: false } },
     lastRenderedCamPos: camera.position.clone(), lastRenderedCamQuat: camera.quaternion.clone(),
-    toneNewReferenceMaterials: noop, fpsWindow: [], frameCount: 0,
+    toneNewReferenceMaterials: noop, fpsWindow: [], frameCount: 0, pace: new IdlePace(),
   });
   for (const id of ["first", "second"]) {
     draw.drawSolid({ ...beam, elementId: asElementId(id), visualAsset: { format: "glb", uri: "/asset.glb" },
@@ -221,4 +222,49 @@ it("leaves transparent materials, arbitrary open meshes and uncut solids alone",
   expect(scene.children.find(child => child.userData.nonPickable)?.children).toHaveLength(0);
   view.setCropBox(null);
   expect(scene.children).toHaveLength(1);
+});
+
+it("shares repeated mesh buffers per draw while keeping both placements pickable and disposing each buffer once", () => {
+  const { view, nativeRoot, hit } = fixture();
+  const log = twoLevels("reused shapes");
+  for (const [elementId, y] of [["a", 0], ["b", 1000]] as const) {
+    const placement = { kind: "line", start: { x: -600, y }, end: { x: 600, y } };
+    log.ok({ type: "create_element", kind: "beam", elementId, levelId: "L1", size: { widthMm: 80, depthMm: 160 }, placement });
+    log.ok({
+      type: "set_element_placement", elementId,
+      placement: { ...placement, levelId: "L1", startOffsetMm: 0, endOffsetMm: 100, lateral: "center", vertical: "bottom" },
+    });
+  }
+  view.setAuthored(log.head);
+  const body = (id: string) => nativeRoot.children.find(child => child.userData.elementId === id) as THREE.Mesh;
+  const edges = (id: string) => (body(id).children[0] as THREE.LineSegments).geometry;
+  expect(body("a")).not.toBe(body("b"));
+  expect(body("a").geometry).toBe(body("b").geometry);
+  expect(edges("a")).toBe(edges("b"));
+  const fromAbove = (z: number) => hit(new THREE.Vector3(0, 2, z), new THREE.Vector3(0, -1, 0))?.object;
+  expect(fromAbove(0)).toBe(body("a"));
+  expect(fromAbove(-1)).toBe(body("b"));
+  const prior = body("a").geometry;
+  const disposeBody = jest.spyOn(prior, "dispose");
+  const disposeEdges = jest.spyOn(edges("a"), "dispose");
+  view.setAuthored(twoLevels("different").head);
+  expect(disposeBody).toHaveBeenCalledTimes(1);
+  expect(disposeEdges).toHaveBeenCalledTimes(1);
+  expect(fromAbove(0)).toBeUndefined();
+  view.setAuthored(log.head);
+  expect(body("a").geometry).not.toBe(prior);
+});
+
+test("the crop box's outline and grips are put away while someone walks, and come back after", () => {
+  const view = Object.create(ModelViewer3D.prototype) as ModelViewer3D;
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+  camera.position.set(4, 4, 4);
+  camera.lookAt(0.5, 0, 0);
+  camera.updateMatrixWorld();
+  Object.assign(view, { cropBox: crop, cropOutline: { object: { visible: true } }, mode: "3d", gameWalkOn: false, camera: () => camera, size: () => ({ width: 800, height: 800 }) });
+  expect(view.cropGrips()?.length).toBeGreaterThan(0);
+  Object.assign(view, { gameWalkOn: true });
+  expect(view.cropGrips()).toBeNull();
+  Object.assign(view, { gameWalkOn: false });
+  expect(view.cropGrips()?.length).toBeGreaterThan(0);
 });

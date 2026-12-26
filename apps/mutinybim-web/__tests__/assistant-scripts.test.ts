@@ -40,10 +40,15 @@ import { branchApprovalsOf } from "@permitzip/bim-kernel";
 import { confirmAddress, shareByInvitation } from "../__fixtures__/invitation";
 import { seedTeamShare } from "../__fixtures__/team-share";
 import { ApprovalNotices } from "../client/ApprovalNotices";
+import { Approvals } from "../client/approvals";
 import { createApp, type App } from "../src/app";
 import { approvalStanding, type ApprovalPlanEvidence } from "../src/approval-plan";
+import { webRest } from "../src/db-supabase";
+import { ifcReferences } from "../src/ifc-references";
+import { managedFiles } from "../src/managed-files";
+import { createUploads } from "../src/uploads";
 import { createLocalWebStorage } from "../src/web-storage";
-import { hostedSurfaces } from "../src/ifc-surfaces";
+import { hostedSurfaces } from "@permitzip/bim-mcp/linked-ifc";
 import type { IfcReference } from "@permitzip/bim-script/model-files";
 import { HOSTED_PROJECT_ID } from "../src/assistant-tools";
 import type { WebConfig } from "../src/config";
@@ -52,7 +57,9 @@ import { localScripts, type HostedScripts } from "../src/script-sandbox";
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 const REDIRECT = "https://assistant.example/oauth/callback";
 const EDIT_FAMILY = toolFamily("bim_create_level") ?? "";
-const scripts: HostedScripts = localScripts(new LocalScriptRunner({ repoRoot: REPO_ROOT }));
+const runner = new LocalScriptRunner({ repoRoot: REPO_ROOT });
+const scripts: HostedScripts = localScripts(runner);
+afterAll(() => runner.dispose());
 
 let dataDir = "";
 let port = 0;
@@ -127,7 +134,8 @@ async function call(client: Client, name: string, args: Body): Promise<Body> {
 
 async function waitingApproval(cookie: string): Promise<string> {
   for (let i = 0; i < 60; i += 1) {
-    const id = (await (await fetch(`${base}/approvals`, { headers: { cookie } })).text()).match(/\/approvals\/([0-9a-f-]{36})"/)?.[1];
+    // The history page can still link an earlier, already approved branch creation.
+    const id = (await (await fetch(`${base}/api/hosted/approvals/waiting`, { headers: { cookie } })).text()).match(/\/approvals\/([0-9a-f-]{36})"/)?.[1];
     if (id) return id;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -179,7 +187,7 @@ async function approveInEditor(cookie: string, modelId: string, modelName: strin
   });
   try {
     const onSignedOut = jest.fn();
-    const ui = render(createElement(ApprovalNotices, { modelId, modelName, onSignedOut }));
+    const ui = render(createElement(ApprovalNotices, { approvals: new Approvals(), modelId, modelName, onSignedOut }));
     const button = await ui.findByRole("button", { name: "Approve" });
     expect(ui.getByRole("region", { name: "Waiting for your approval" }).textContent).toContain("to change this model");
     expect(ui.getByRole("link", { name: "See exactly what changes" }).getAttribute("href")).toBe(`/approvals/${requestId}`);
@@ -263,7 +271,7 @@ test("linkedPointSamples carries only the requested host measurements through an
   app = createApp(config(port), {
     editor: false, scripts, storage: context => ({
       ...createLocalWebStorage(context),
-      ifc: { surfaces: read, open: async () => null, reap: async () => {}, change: async () => null,
+      ifc: { registrationEmpty: async () => false, surfaces: read, open: async () => null, reap: async () => {}, change: async () => null,
         plans: async () => { throw new Error("Unexpected plan read during mesh sampling"); },
         isCurrentSource: async () => { throw new Error("Unexpected source download"); },
         panel: async () => { throw new Error("Unexpected panel read"); }, session: async () => [] },
@@ -472,6 +480,60 @@ test("the hosted files list and downloads stay empty until the exact export-bear
     expect((await savedHead())?.revision).toBe(glb.revision);
   } finally {
     await other.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("revoking a shared editor after approval blocks the exact pending export and its retry", async () => {
+  const owner = await signUp("owner@studio.example", "Studio Owner");
+  const email = "author@consultant.example";
+  const editor = await signUp(email, "Consultant");
+  const modelId = await makeModel(owner, "Review Coordination");
+  await shareByInvitation(base, dataDir, { owner, recipient: editor, modelId, email, role: "edit" });
+  const user = await app!.db.userByEmail(email);
+  if (!user) throw new Error("Missing invited editor");
+  const before = await app!.models.head(modelId);
+  const target = { project_id: HOSTED_PROJECT_ID, model_id: modelId };
+  const client = await connect(await signInAssistant(editor));
+  try {
+    const script = { source: KIT_EXAMPLE_SOURCES["export-3d-object"]!, reads: { levels: true } };
+    const preview = await call(client, "bim_run_script", { ...target, script });
+    expect(preview).toMatchObject({
+      status: "previewed", export_manifest: { destination: { model_id: modelId }, status: "pending_approval" },
+    });
+    const args = (preview.apply_with as { args: Body }).args;
+    const pending = call(client, "bim_apply_output", args);
+    void pending.catch(() => {});
+    const approvalId = await waitingApproval(editor);
+    expect(await pending).toMatchObject({ status: "not_approved" });
+    await approveOnPage(editor, approvalId);
+    expect(await app!.models.head(modelId)).toEqual(before);
+    expect(await app!.db.files.of(modelId)).toEqual([]);
+
+    const removed = await post(`/models/${modelId}/share/${user.id}/delete`, {}, owner);
+    expect(removed.status).toBe(200);
+    expect(await removed.text()).toContain("They no longer have access.");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await call(client, "bim_apply_output", args);
+      expect(JSON.stringify(result)).toContain("isn't in your account or shared with you");
+      expect(result.exported_files).toBeUndefined();
+      expect(await app!.models.head(modelId)).toEqual(before);
+      expect(await app!.db.files.of(modelId)).toEqual([]);
+      expect(await app!.db.sharesOf(modelId)).toEqual([]);
+    }
+
+    // Re-admission can restore reads without restoring the previous write authority.
+    await shareByInvitation(base, dataDir, { owner, recipient: editor, modelId, email, role: "view" });
+    const readOnly = await app!.db.sharesOf(modelId);
+    expect(readOnly).toMatchObject([{ user_id: user.id, role: "view" }]);
+    expect(await call(client, "bim_model_summary", target)).toMatchObject({ revision: before.revision });
+    const replay = await call(client, "bim_apply_output", args);
+    expect(JSON.stringify(replay)).toContain("view-only");
+    expect(replay.exported_files).toBeUndefined();
+    expect(await app!.db.sharesOf(modelId)).toEqual(readOnly);
+    expect(await app!.models.head(modelId)).toEqual(before);
+    expect(await app!.db.files.of(modelId)).toEqual([]);
+  } finally {
     await client.close();
   }
 }, 120_000);
@@ -1359,7 +1421,89 @@ async function waitForApplyApproval(client: Client, args: Body): Promise<Body> {
   return pending;
 }
 
-test("a fresh transport reads a pending branch creation and a branch edit without rerunning either", async () => {
+test("a request that goes stale while it waits says so on every notice, and its assistant is told to preview again", async () => {
+  await app?.close();
+  await start(60_000, 400);
+  const owner = await signUp("stale-owner@example.test", "Owner");
+  const modelId = await makeModel(owner, "Shared finish");
+  const access = await signInAssistant(owner);
+  const client = await connect(access);
+  const poller = await connect(access);
+  const wallWithFinish = (wall: string, y: number, color: string | null) => `import { defineScript, rendering } from "@permitzip/bim-script";
+    export default defineScript({ kind: "layout", reads: { levels: true }, parameters: {}, run(ctx) {
+      const levelId = ctx.model.levels()[0].id;
+      ${color ? `rendering.defineMaterial(ctx, { id: "project.shared_finish", name: "Shared finish", category: "finish", color: "${color}", roughness: 0.8 });` : ""}
+      ctx.edit({ type: "create_element", kind: "wall", elementId: "${wall}", levelId, placement: { kind: "line", start: { x: 0, y: ${y} }, end: { x: 3000, y: ${y} } }, size: { thicknessMm: 150 } });
+    } });`;
+  const ask = async (source: string) => {
+    const preview = await call(client, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id: modelId, script: { source } });
+    expect(preview).toMatchObject({ status: "previewed" });
+    const args = (preview.apply_with as { args: Body }).args;
+    const pending = await waitForApplyApproval(client, args);
+    return { args, id: String(pending.approval_url).split("/").at(-1)! };
+  };
+  /** Sends the same apply until it ends, as an assistant does. */
+  const ending = async (args: Body) => {
+    let answer = await call(poller, "bim_apply_output", args);
+    for (let i = 0; i < 80 && answer.status === "pending"; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      answer = await call(poller, "bim_apply_output", args);
+    }
+    return answer;
+  };
+  const get = async (url: string) => (await fetch(`${base}${url}`, { headers: { cookie: owner } })).text();
+  const waiting = async () => (JSON.parse(await get("/api/hosted/approvals/waiting")) as { waiting: { id: string; outdated?: string }[] }).waiting;
+  try {
+    // Three previews on one revision: two save the same project material, one doesn't.
+    const first = await ask(wallWithFinish("wall-a", 0, "#cc3333"));
+    const second = await ask(wallWithFinish("wall-b", 1500, "#3333cc"));
+    const apart = await ask(wallWithFinish("wall-c", 3000, null));
+    expect((await waiting()).filter((w) => w.outdated)).toEqual([]);
+    expect(await get("/models")).toContain("Approve or decline it on the review page");
+    await approveOnPage(owner, first.id);
+    expect(await ending(first.args)).toMatchObject({ status: "saved" });
+    const head = (await app!.models.head(modelId))!;
+
+    // The person is told on the notices, the list and the review page.
+    let shown = await waiting();
+    for (let i = 0; i < 50 && !shown.some((w) => w.outdated); i++) { await new Promise((r) => setTimeout(r, 200)); shown = await waiting(); }
+    expect(shown.filter((w) => w.outdated).map((w) => w.id)).toEqual([second.id]);
+    const words = shown.find((w) => w.id === second.id)!.outdated!;
+    expect(words).toMatch(/can't be approved.*Nothing was saved.*new preview/);
+    expect(await get("/approvals")).toContain("Out of date");
+    for (const page of ["/models", "/approvals"]) {
+      const dom = new JSDOM(await get(page));
+      try {
+        const notice = dom.window.document.querySelector(`form[action="/approvals/${second.id}"]`)!.closest('[data-testid="approval-notice"], li')!;
+        expect(notice.textContent).toContain(words.replace(/\s+/g, " "));
+        expect([...notice.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Dismiss"]);
+        expect(notice.querySelector(`a[href="/approvals/${second.id}"]`)).not.toBeNull();
+      } finally { dom.window.close(); }
+    }
+
+    // The assistant reading its pending apply learns it too.
+    expect(await ending(second.args)).toMatchObject({ status: "stale_preview", code: "stale_base", current_revision: head.revision, nothing_changed: true, conflicting_element_ids: ["etype:material:PROJECT.SHARED_FINISH"], message: expect.stringContaining("Run bim_run_script again") });
+    // Sent once more, the script runs again: still stale, and nobody is asked twice.
+    expect(await ending(second.args)).toMatchObject({ status: "stale_preview", nothing_changed: true });
+    expect(await waiting()).toHaveLength(2);
+
+    // Nothing became approvable, and the request that shares nothing still waits and lands.
+    expect((await post(`/approvals/${second.id}`, { decision: "approve" }, owner)).status).toBe(409);
+    expect(await app!.models.head(modelId)).toEqual(head);
+    expect(await call(poller, "bim_apply_output", apart.args)).toMatchObject({ status: "pending", waiting_for: "approval" });
+    expect((await post(`/approvals/${second.id}`, { decision: "decline" }, owner)).status).toBe(200);
+    expect((await waiting()).map((w) => w.id)).toEqual([apart.id]);
+    await approveOnPage(owner, apart.id);
+    expect(await ending(apart.args)).toMatchObject({ status: "saved" });
+    const end = (await app!.models.head(modelId))!;
+    expect([end.elements["wall-a"], end.elements["wall-b"], end.elements["wall-c"]].map(Boolean)).toEqual([true, false, true]);
+  } finally {
+    await client.close();
+    await poller.close();
+  }
+}, 120_000);
+
+test("a fresh transport replays saved creations and edits but checks a distinct branch preview", async () => {
   await app?.close();
   await start(60_000, 400);
   const owner = await signUp("owner@example.test", "Owner");
@@ -1367,29 +1511,48 @@ test("a fresh transport reads a pending branch creation and a branch edit withou
   const access = await signInAssistant(owner);
   const client = await connect(access);
   const poller = await connect(access);
-  const apply = async (branch: string, source: string) => {
+  const result = async (args: Body) => {
+    let answer = await call(poller, "bim_apply_output", args);
+    for (let i = 0; i < 50 && answer.status === "pending"; i++) answer = await call(poller, "bim_apply_output", args);
+    return answer;
+  };
+  const previewArgs = async (branch: string, source: string) => {
     const preview = await call(client, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id: modelId, branch, script: { source } });
     expect(preview.status).toBe("previewed");
-    const args = (preview.apply_with as { args: Body }).args;
+    return (preview.apply_with as { args: Body }).args;
+  };
+  const apply = async (args: Body) => {
     const pending = await waitForApplyApproval(client, args);
     const request = await waitingApproval(owner);
     await post(`/approvals/${request}`, { decision: "approve" }, owner);
-    let saved = await call(poller, "bim_apply_output", args);
-    for (let i = 0; i < 50 && saved.status === "pending"; i++) saved = await call(poller, "bim_apply_output", args);
+    const saved = await result(args);
     expect(saved).toMatchObject({ status: "saved", apply_id: pending.apply_id });
-    expect(await call(poller, "bim_apply_output", args)).toEqual(saved);
-    return saved;
+    return { saved, args };
   };
   try {
-    const created = await apply("main", `import { defineScript, branches } from "@permitzip/bim-script";
+    const create = `import { defineScript, branches } from "@permitzip/bim-script";
       export default defineScript({ kind: "layout", reads: {}, parameters: {}, run(ctx) {
         branches.create(ctx, { name: "Review", from: "main" });
-      } });`);
-    expect(created.branch_result).toBe("started");
-    const branch = (created.branch as { id: string }).id;
+      } });`;
+    const original = await previewArgs("main", create);
+    const other = await previewArgs("main", create);
+    expect(original.branch_creation_id).toEqual(expect.any(String));
+    expect(other.branch_creation_id).toEqual(expect.any(String));
+    expect(other.branch_creation_id).not.toBe(original.branch_creation_id);
+    const created = await apply(original);
+    expect(created.saved).toMatchObject({ action: "create", branch_result: "started" });
+    const branch = (created.saved.branch as { id: string }).id;
+    expect(await result(created.args)).toEqual(created.saved);
+    // A second preview of identical source must check the live branch list.
+    expect(await result(other)).toMatchObject({
+      status: "refused", action: "create", nothing_changed: true, message: expect.stringContaining(`(${branch}) is already open`),
+    });
+    const summary = await call(client, "bim_model_summary", { project_id: HOSTED_PROJECT_ID, model_id: modelId, branch: "main" });
+    expect(summary.branches).toEqual([expect.objectContaining({ id: branch, name: "Review" })]);
     const copy = `${modelId}~${branch}`;
     const revision = (await app!.models.headFor(modelId, copy))!.revision;
-    await apply(branch, LEVEL_SCRIPT("only-on-copy", "Copy level", 4000));
+    const edit = await apply(await previewArgs(branch, LEVEL_SCRIPT("only-on-copy", "Copy level", 4000)));
+    expect(await call(poller, "bim_apply_output", edit.args)).toEqual(edit.saved);
     const savedCopy = await app!.models.headFor(modelId, copy);
     expect(savedCopy?.revision).toBe(revision + 1);
     expect(savedCopy?.elements["only-on-copy"]).toMatchObject({ kind: "level", name: "Copy level" });
@@ -1653,14 +1816,15 @@ test("an invited reviewer can read the shared change note but not its internal r
     await shareByInvitation(base, dataDir, { owner: author, recipient: reviewer, modelId, email: reviewerEmail, role: "view" });
 
     const reads = { kinds: ["determination"] };
-    const readSource = [
+    const noteScript = (body: string) => [
       'import { defineScript } from "@permitzip/bim-script";',
       'export default defineScript({ kind: "layout", reads: { kinds: ["determination"] }, parameters: {},',
       '  run(ctx) {',
-      '    ctx.report("notes", ctx.decisions.storybook({ key: "script.change_note", includePublicNotes: true, includePrivateNotes: true }).entries);',
+      body,
       '  }',
       '});',
     ].join("\n");
+    const readSource = noteScript('ctx.report("notes", ctx.decisions.storybook({ key: "script.change_note", includePublicNotes: true, includePrivateNotes: true }).entries);');
     const summary = await call(reviewerAssistant, "bim_model_summary", target);
     expect(summary).toMatchObject({ provenance: { entries: [expect.objectContaining({ id: note?.id, hasPublicNote: true })] } });
     expect(JSON.stringify(summary)).not.toContain(privateNote);
@@ -1671,6 +1835,45 @@ test("an invited reviewer can read the shared change note but not its internal r
     ] });
     expect(JSON.stringify(viewed)).not.toContain(privateNote);
     expect(JSON.stringify(viewed.report)).not.toContain('"privateNote"');
+
+    // A public decision with an internal-only note still counts as a decision.
+    // Compare every public field, including titles and truncation metadata, after a warm read.
+    const marker = "FIRM-A-ONLY-SECOND-MEASUREMENT";
+    const decision = {
+      subject: { kind: "model" }, key: "coordination.measurement", value: 4000, unit: "mm",
+      reasoning: "Recorded against the datum.", decidedBy: "Engineer", privateNote: marker,
+    };
+    const saveSource = noteScript(`ctx.decisions.record(${JSON.stringify(decision)});`);
+    const run = (client: Client, source: string) => call(client, "bim_run_script", { ...target, script: { source, reads } });
+    const proposed = await run(authorAssistant, saveSource);
+    expect(proposed).toMatchObject({ status: "previewed" });
+    const saved = await call(authorAssistant, "bim_apply_output", (proposed.apply_with as { args: Body }).args);
+    expect(saved).toMatchObject({ status: "saved" });
+    expect(JSON.stringify([proposed, saved])).not.toContain(marker);
+    const firstPage = (includePrivateNotes: boolean) => noteScript(
+      `ctx.report("notes", ctx.decisions.storybook({ limit: 1, includePublicNotes: true, includePrivateNotes: ${includePrivateNotes} }));`,
+    );
+    const indexSource = firstPage(true);
+    const ownerIndex = await run(authorAssistant, indexSource);
+    expect(ownerIndex).toMatchObject({ status: "reported", report: [{ label: "notes", value: {
+      entries: [expect.objectContaining({ key: decision.key, privateNote: marker, hasPublicNote: false })],
+    } }] });
+    const publicIndex = await run(authorAssistant, firstPage(false));
+    const external = await run(reviewerAssistant, indexSource);
+    expect(external).toMatchObject({ status: "reported", report: [{ label: "notes", value: {
+      returned: 1, total: 2, more: 1, entries: [expect.objectContaining({ key: decision.key, hasPublicNote: false })],
+    } }] });
+    expect(external.report).toEqual(publicIndex.report);
+    const updated = await call(reviewerAssistant, "bim_model_summary", target);
+    expect(updated).toMatchObject({ provenance: { entries: expect.arrayContaining([expect.objectContaining({ key: decision.key })]) } });
+    const routes = ["/api/projects/" + modelId + "/building-model", "/models/" + modelId + "/files"];
+    const open = (path: string) => fetch(base + path, { headers: { cookie: reviewer }, redirect: "manual" });
+    for (const path of routes) {
+      const response = await open(path);
+      expect(response.status).toBe(200);
+      const visible = JSON.stringify([response.url, Array.from(response.headers.entries()), await response.text(), updated, external]);
+      for (const hidden of [marker, "PILOT-INTERNAL-RATIONALE"]) expect(visible).not.toContain(hidden);
+    }
 
     const reviewerId = (await app?.db.userByEmail(reviewerEmail))?.id;
     expect(reviewerId).toBeTruthy();
@@ -1683,9 +1886,18 @@ test("an invited reviewer can read the shared change note but not its internal r
     const deniedRun = await call(reviewerAssistant, "bim_run_script", { ...target, script: { source: readSource, reads } });
     expect(JSON.stringify(deniedRun)).toContain("isn't in your account or shared with you");
     expect(deniedRun.report).toBeUndefined();
+    for (const path of routes) {
+      const response = await open(path);
+      expect([403, 404]).toContain(response.status);
+      const body = await response.text();
+      for (const hidden of [marker, publicNote, "Sample Coordination Building"]) expect(body).not.toContain(hidden);
+    }
+    const revoked = await run(reviewerAssistant, indexSource);
+    expect(JSON.stringify(revoked)).toContain("isn't in your account or shared with you");
+    expect(revoked.report).toBeUndefined();
     // Sharing never removed the underlying note or the owner's ability to read the model.
     const authorSummary = await call(authorAssistant, "bim_model_summary", target);
-    expect(authorSummary).toMatchObject({ provenance: { entries: [expect.objectContaining({ id: note?.id, privateNote })] } });
+    expect(authorSummary).toMatchObject({ provenance: { entries: expect.arrayContaining([expect.objectContaining({ id: note?.id, privateNote })]) } });
     const internal = await call(authorAssistant, "bim_run_script", { ...target, script: { source: readSource, reads } });
     expect(internal).toMatchObject({ status: "reported", report: [{ label: "notes", value: [expect.objectContaining({ id: note?.id, privateNote, publicNote })] }] });
     expect((await app?.models.head(modelId))?.elements[note?.id ?? ""]).toMatchObject({ determination: { privateNote } });
@@ -1994,7 +2206,7 @@ function openMain(author: string, baseId: string, principal: { id: string; displ
   });
 }
 
-test("an approved script saves the editor's merge proposal for the person, and only after approval each time", async () => {
+async function proposalFixture() {
   const email = "proposal-author@example.test";
   const author = await signUp(email, "Proposal author");
   const viewerEmail = "proposal-viewer@example.test";
@@ -2021,6 +2233,50 @@ test("an approved script saves the editor's merge proposal for the person, and o
   const listed = async () => (await merges({ action: "list" })).proposals as Body[];
   const client = await connect(await signInAssistant(author));
   const viewerClient = await connect(await signInAssistant(viewer), () => "accept");
+  return { author, principal, baseId, branchId, branch, modelId, merges, listed, client, viewerClient };
+}
+
+test("a hosted merge preview shows the editor's findings before submission and distinguishes a repaired branch", async () => {
+  const { branchId, branch, modelId, merges, listed, client, viewerClient } = await proposalFixture();
+  const run = (agent: Client, step: "checks" | "propose") => call(agent, "bim_run_script", {
+    project_id: HOSTED_PROJECT_ID, model_id: modelId, script: { source: KIT_EXAMPLE_SOURCES["merge-proposal-checks"]! }, values: { step },
+  });
+  try {
+    expect(await branch.edit({ type: "create_sheet", sheetId: "option-a-sheet", number: "A-102", name: "PLAN",
+      fields: { client: "Sample Regional Transit Authority, Capital Programs and Facilities Design Division" } },
+      { idempotencyKey: "option-a-sheet" })).toMatchObject({ status: "saved" });
+    const comparison = await branch.mergeRequest({ type: "merge_preview" });
+    if (comparison.type !== "merge_preview_result") throw new Error("No merge preview");
+    const { branchName, baseRevision, branchHead, mainHead, parts } = comparison.preview;
+    const preview = await run(client, "propose");
+    expect(preview).toMatchObject({ status: "previewed", nothing_changed: true, approval: "ask_every_time",
+      proposal: { branch_head: branchHead, target_head: mainHead, checks: expect.any(String),
+        check_results: { revision: branchHead, scope: { model: "source", baseRevision, targetRevision: mainHead },
+          complete: true, counts: { error: 1 }, top: [expect.objectContaining({ check: "sheet", rule: "title_block_overflow", sheet: "A-102" })] } } });
+    const refused = await run(viewerClient, "propose");
+    expect(refused).toMatchObject({ status: "has_issues", nothing_changed: true, message: expect.stringContaining("needs edit access") });
+    expect(refused).not.toHaveProperty("proposal");
+    expect(JSON.stringify(refused)).not.toContain("title_block_overflow");
+    expect(await listed()).toEqual([]);
+
+    // Submit from the editor and compare its findings with the previous script preview.
+    const { id } = await merges({ action: "propose", body: { branchId, branchName, baseRevision, branchHead, mainHead, digests: parts.map(p => p.deltaDigest) } });
+    const pull = (await merges({ action: "pullGet", id })).pull as Body;
+    expect(pull.checks).toMatchObject((preview.proposal as { check_results: Body }).check_results);
+
+    expect(await branch.edit({ type: "set_sheet_properties", sheetId: "option-a-sheet", fields: { client: "Sample" } },
+      { idempotencyKey: "repair-sheet" })).toMatchObject({ status: "saved" });
+    expect(await run(client, "checks")).toMatchObject({ status: "reported", report: [{ value: { proposals: [
+      { id, sourceChanged: true, counts: { error: 1 }, checkedRevision: branchHead },
+    ] } }] });
+    expect(await run(client, "propose")).toMatchObject({ status: "previewed", nothing_changed: true,
+      proposal: { refreshes: id, check_results: { revision: branchHead + 1, complete: true, total: 0, top: [] } } });
+    expect((await merges({ action: "pullGet", id })).pull).toMatchObject({ branchHead });
+  } finally { branch.close(); await Promise.all([client.close(), viewerClient.close()]); }
+}, 180_000);
+
+test("an approved script saves the editor's merge proposal for the person, and only after approval each time", async () => {
+  const { author, principal, baseId, branchId, branch, modelId, merges, listed, client, viewerClient } = await proposalFixture();
   const script = (body: string) => ({ reads: {}, source: `import { defineScript, branches } from "@permitzip/bim-script";
     export default defineScript({ kind: "layout", reads: {}, parameters: {}, run(ctx) { ${body} } });` });
   const run = (agent: Client, body: string, model_id = modelId) => call(agent, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id, script: script(body) });
@@ -2109,7 +2365,7 @@ test("an approved script saves the editor's merge proposal for the person, and o
     expect(list.value.find(b => b.id === branchId)).toMatchObject({ proposal: { id: proposalId, state: "open" } });
     const example = await call(client, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id: modelId,
       script: { source: KIT_EXAMPLE_SOURCES["merge-proposal-checks"]! }, values: { step: "checks" } });
-    expect(example).toMatchObject({ status: "reported", report: [{ label: "1 merge proposal", value: { proposals: [{ id: proposalId, branch: "Option A", branchHead: branchBefore!.revision, summary: "Ready for review", checksComplete: expect.any(Boolean) }] } }] });
+    expect(example).toMatchObject({ status: "reported", report: [{ label: "1 merge proposal", value: { proposals: [{ id: proposalId, branch: "Option A", branchHead: branchBefore!.revision, checkScope: { model: "source", baseRevision, targetRevision: mainHead }, summary: "Ready for review", checksComplete: expect.any(Boolean) }] } }] });
     const exampleProposal = await call(client, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id: modelId,
       script: { source: KIT_EXAMPLE_SOURCES["merge-proposal-checks"]! }, values: { step: "propose" } });
     expect(exampleProposal).toMatchObject({ status: "previewed", approval: "ask_every_time", proposal: { target: "Main", refreshes: proposalId } });
@@ -2129,6 +2385,25 @@ test("an approved script saves the editor's merge proposal for the person, and o
     const page = await (await fetch(base + String(asked.message).match(/\/approvals\/[0-9a-f-]{36}/)![0], { headers: { cookie: author } })).text();
     expect(page).toContain(`at Rev ${branchBefore!.revision} into Main at Rev ${mainBefore.revision + 1}`);
     expect(await listed()).toEqual(proposals);
+
+    // Commenting promotes the proposal into a full pull request. The same
+    // script must refresh its comparison without replacing the discussion.
+    const discussed = (await merges({ action: "pullComment", id: proposalId, version: pull.version, body: "Keep this thread" })).pull as Body;
+    const refresh = await run(client, 'branches.proposeMerge(ctx, { summary: "Updated comparison" });');
+    expect(refresh).toMatchObject({ status: "previewed", approval: "ask_every_time", nothing_changed: true,
+      proposal: { refreshes: proposalId, pull_version: discussed.version, target_head: mainBefore.revision + 1 } });
+    expect((await merges({ action: "pullGet", id: proposalId })).pull).toMatchObject({ mainHead: mainBefore.revision });
+    const refreshed = await approve((refresh.apply_with as { args: Body }).args);
+    expect(refreshed).toMatchObject({ status: "saved", refreshed: true });
+    const updated = (await merges({ action: "pullGet", id: proposalId })).pull as Body;
+    expect(updated).toMatchObject({ id: proposalId, status: "open", body: "Ready for review", mainHead: mainBefore.revision + 1,
+      checks: { revision: branchBefore!.revision, scope: { model: "source", baseRevision, targetRevision: mainBefore.revision + 1 },
+        words: expect.stringContaining("Rebase and refresh") },
+      canMerge: false, threads: [{ comments: [{ body: "Keep this thread" }] }] });
+    expect((updated.events as Body[]).at(-1)).toMatchObject({ kind: "refreshed", agent: { name: "Test Assistant" },
+      author: { id: principal.id }, body: expect.stringContaining("Updated comparison") });
+    expect((await app!.models.head(baseId)).revision).toBe(mainBefore.revision + 1);
+    expect(await app!.models.headFor(baseId, modelId)).toEqual(branchBefore);
   } finally { branch.close(); await Promise.all([client.close(), viewerClient.close()]); }
 }, 180_000);
 
@@ -2193,6 +2468,42 @@ test("hosted consent for a nested copy respects a parent's read grant withdrawn 
   } finally { main.close(); await Promise.all([guest.close(), control.close()]); }
 }, 120_000);
 
+test("a branch a person can't see, or no longer sees, reads like a name no branch has", async () => {
+  const ownerEmail = "names-owner@example.test";
+  const editorEmail = "names-editor@example.test";
+  const owner = await signUp(ownerEmail, "Names owner");
+  const editor = await signUp(editorEmail, "Names editor");
+  const stranger = await signUp("names-stranger@example.test", "Names stranger");
+  const modelId = await makeModel(owner, "Workshop");
+  await shareByInvitation(base, dataDir, { owner, recipient: editor, modelId, email: editorEmail, role: "edit" });
+  const editorRow = (await app!.db.userByEmail(editorEmail))!;
+  const main = await openMain(owner, modelId, (await app!.db.userByEmail(ownerEmail))!);
+  const made = await main.lineageRequest({ type: "lineage_create", name: "Private study", role: "private_option" }).finally(() => main.close());
+  if (made.type !== "lineage_saved") throw new Error(JSON.stringify(made));
+  const { id } = made.lineage;
+  const share = (data: Record<string, string>) => post(`/models/${modelId}/copy-access/${id}`, data, owner);
+  const [ownerClient, editorClient, strangerClient] = await Promise.all([owner, editor, stranger].map(async (cookie) => connect(await signInAssistant(cookie))));
+  if (!ownerClient || !editorClient || !strangerClient) throw new Error("not signed in");
+  const named = (client: Client, branch: string) => call(client, "bim_model_summary", { project_id: HOSTED_PROJECT_ID, model_id: modelId, branch });
+  const unknown = (branch: string) => ({ message: `No hosted branch "${branch}" found. No open hosted branches exist on this model yet. Pass "main" to target Main.` });
+  try {
+    expect(await named(ownerClient, "Private study")).toMatchObject({ current_branch: { id } });
+    for (const name of ["Private study", id, "No such branch"]) expect(await named(editorClient, name)).toEqual(unknown(name));
+
+    expect((await share({ email: editorEmail, copy_access: "read" })).status).toBe(303);
+    expect(await named(editorClient, "Private study")).toMatchObject({ current_branch: { id } });
+    expect((await share({ recipient: editorRow.id, copy_access: "remove" })).status).toBe(303);
+    expect(await named(editorClient, "Private study")).toEqual(unknown("Private study"));
+
+    // Without the model, the branch isn't looked for at all. The same once access to it ends mid-session.
+    const refused = await named(strangerClient, "Private study");
+    expect(refused).toEqual({ message: expect.stringContaining("The model server refused access") });
+    expect(await named(strangerClient, "No such branch")).toEqual(refused);
+    expect((await post(`/models/${modelId}/share/${editorRow.id}/delete`, {}, owner)).ok).toBe(true);
+    expect(await named(editorClient, "Private study")).toEqual(refused);
+  } finally { await Promise.all([ownerClient.close(), editorClient.close(), strangerClient.close()]); }
+}, 120_000);
+
 test("CLI saves only to the approved copy or explicitly authorized Main", async () => {
   const email = "cli@example.test";
   const author = await signUp(email, "CLI owner");
@@ -2211,7 +2522,19 @@ test("CLI saves only to the approved copy or explicitly authorized Main", async 
     await writeFile(file, LEVEL_SCRIPT(id, id, onMain ? 5000 : 4000));
     const flags = onMain ? ["--main"] : ["--branch", branch];
     const run = () => cli(access, "run", file, "--model", baseId, ...flags, "--apply");
-    await expect(run()).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("not_approved") });
+    // execFile also rejects on startup and transport failures. Distinguish those from a refusal
+    // without printing stderr, which can contain the server address or private data.
+    const failure = await run().then(() => null, (error: unknown) => error);
+    if (failure && typeof failure === "object" && "stdout" in failure && failure.stdout === "") {
+      const stderr = "stderr" in failure && typeof failure.stderr === "string" ? failure.stderr : "";
+      const step = stderr.includes("Review the proposed change at") ? "after preview" : "before the approval prompt";
+      const reason = stderr.includes("timed out") ? "timeout"
+        : stderr.includes("Cannot read the CLI account") ? "account request failed"
+        : stderr.includes("Unexpected response") ? "unexpected response"
+        : stderr.includes("Remote command failed") ? "remote command failed" : "no JSON output";
+      throw new Error(`CLI on ${onMain ? "Main" : "the copy"} failed ${step}: ${reason}`);
+    }
+    expect(failure).toMatchObject({ code: 1, stdout: expect.stringContaining("not_approved") });
     expect((await app.models.headFor(baseId, target))?.elements[id]).toBeUndefined();
     await approveOnPage(author, await waitingApproval(author));
     expect(await run()).toMatchObject({ status: "saved" });
@@ -2267,6 +2590,98 @@ if (process.env.MUTINY_TEST_KEYCHAIN === "1") test("CLI keychain survives a proc
   }
 }, 90000);
 
+test("a native proposal PDF needs a verified empty Main registration through publication", async () => {
+  await app?.close();
+  let model = "";
+  let registration: unknown = [];
+  const probe = jest.fn(async () => Response.json(registration));
+  const fetchImpl = async (input: string) => {
+    const url = new URL(input);
+    if (!url.pathname.endsWith("/web_ifc_references") || url.searchParams.get("model_id") !== "eq." + model) {
+      throw new Error("Unexpected IFC read");
+    }
+    // A full model read also lists IFC surfaces. Only advance the race fixture
+    // for the bounded registration probes made by the PDF publisher.
+    if (url.searchParams.get("select") === "id" && url.searchParams.get("limit") === "1") return probe();
+    if (url.searchParams.get("order") === "id") return Response.json([]);
+    throw new Error("Unexpected IFC query");
+  };
+  const backend = { url: "https://example.test", secretKey: "test", fetchImpl };
+  const db = webRest(backend), managed = managedFiles(backend);
+  const ifc = ifcReferences(db, createUploads(db, { id: "test", managed }), managed);
+  app = createApp(config(port), {
+    editor: false, scripts, storage: context => ({ ...createLocalWebStorage(context), ifc }),
+  });
+  await app.listen();
+  const owner = await signUp("owner@example.test", "Owner");
+  model = await makeModel(owner, "Workshop");
+  const principal = (await app.db.userByEmail("owner@example.test"))!;
+  const main = await openMain(owner, model, principal);
+  const made = await main.request({ type: "branch_create", name: "Sheet review" }).finally(() => main.close());
+  if (made.type !== "branch_saved") throw new Error("No branch");
+  const branch = made.branch.branchId;
+  const client = await connect(await signInAssistant(owner), () => "accept");
+  const run = (action: string, on = branch) => {
+    const source = `import { defineScript, documents, units, branches } from "@permitzip/bim-script";
+      export default defineScript({ kind: "layout", reads: { all: true }, parameters: {}, run(ctx) { ${action} } });`;
+    return call(client, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id: model, branch: on, script: { source } });
+  };
+  try {
+    const preview = await run(`const view = documents.planView(ctx, { name: "Workshop", level: ctx.model.levels()[0].id });
+      const sheet = documents.sheet(ctx, { number: "G-000", name: "Native plan" });
+      documents.place(ctx, sheet, view, { x: units.mm(250), y: units.mm(250) });`);
+    expect(preview.status).toBe("previewed");
+    const saved = await call(client, "bim_apply_output", (preview.apply_with as { args: Body }).args);
+    expect(saved.status).toBe("saved");
+    const proof = 'documents.renderSheet(ctx, "G-000", { maxPx: 512 });';
+    const pdf = 'documents.exportModel(ctx, { format: "pdf", scope: { sheet: "G-000" } });';
+    expect(await run(proof)).toMatchObject({ status: "reported", rendered_images: [{ kind: "sheet" }] });
+    const result = await run(pdf);
+    expect(result).toMatchObject({ status: "reported", exported_files: [{
+      target: "pdf", revision: saved.revision, metadata: { counts: { linkedPlans: 0, viewports: 1 } },
+    }] });
+    const [file] = result.exported_files as [{ download_url: string; sha256: string }];
+    expect(file.download_url).toContain(`/models/${model}/files/copy/${branch}/`);
+    const response = await fetch(file.download_url, { headers: { cookie: owner } });
+    expect(response.status).toBe(200);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    expect(bytes.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(file.sha256);
+    expect(await hostedFiles(owner, model)).toEqual([]);
+    const other = await signUp("other@example.test", "Other");
+    expect((await fetch(file.download_url, { headers: { cookie: other } })).status).toBe(404);
+
+    const nested = await run('branches.create(ctx, { name: "Nested review", from: "Sheet review" });');
+    expect(nested.status).toBe("previewed");
+    const created = await call(client, "bim_apply_output", (nested.apply_with as { args: Body }).args);
+    expect(created.status).toBe("saved");
+    const child = (created.branch as { id: string }).id;
+    expect(await run(pdf, child)).toMatchObject({ status: "reported", exported_files: [{
+      target: "pdf", metadata: { counts: { linkedPlans: 0, viewports: 1 } },
+    }] });
+
+    registration = null;
+    expect((await run(pdf)).exported_files).toBeUndefined();
+    registration = [{ id: "unloaded-link" }];
+    expect((await run(pdf)).exported_files).toBeUndefined();
+    expect((await run(pdf, child)).exported_files).toBeUndefined();
+    // A link appears after the cut and before the copy receipt is published.
+    probe.mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(Response.json([]));
+    const changed = await run(pdf);
+    expect(changed.exported_files).toBeUndefined();
+    expect(changed.export_note).toMatch(/source changed/);
+
+    probe.mockImplementationOnce(async () => {
+      await app!.db.deleteAssistantGrantsOf(principal.id);
+      return Response.json([]);
+    });
+    const revoked = await run(pdf);
+    expect(revoked.exported_files).toBeUndefined();
+    expect(revoked.export_note).toMatch(/pin reads.linkedRevisions/);
+    expect(await app.db.assistantGrantsOf(principal.id)).toEqual([]);
+  } finally { await client.close(); }
+}, 120000);
+
 test("a pinned branch IFC report checks saved geometry and revalidates before publishing any output", async () => {
   await app?.close();
   const revision = "a".repeat(64);
@@ -2293,7 +2708,7 @@ test("a pinned branch IFC report checks saved geometry and revalidates before pu
   app = createApp(config(port), {
     editor: false, scripts, storage: context => ({
       ...createLocalWebStorage(context),
-      ifc: { surfaces, plans, open: async () => null, reap: async () => {}, change: async () => null,
+      ifc: { registrationEmpty: async () => false, surfaces, plans, open: async () => null, reap: async () => {}, change: async () => null,
         isCurrentSource: async () => { throw new Error("Unexpected source download"); },
         panel: async () => { throw new Error("Unexpected panel read"); }, session: async () => [] },
     }),
@@ -2308,14 +2723,22 @@ test("a pinned branch IFC report checks saved geometry and revalidates before pu
       export default defineScript({ kind: "layout", reads: ${JSON.stringify(reads)}, parameters: {}, run(ctx) { ${action} } });`;
     return call(client, "bim_run_script", { project_id: HOSTED_PROJECT_ID, model_id, ...(branch ? { branch } : {}), script: { source, reads } });
   };
-  const save = async (preview: Body) => {
+  const save = async (preview: Body, review: "assistant" | "plan") => {
     expect(preview).toMatchObject({ status: "previewed" });
-    const saved = await call(client, "bim_apply_output", (preview.apply_with as { args: Body }).args);
+    const applying = call(client, "bim_apply_output", (preview.apply_with as { args: Body }).args);
+    // A routed duct now has visual evidence and waits for the owner's page decision.
+    if (review === "plan") {
+      const id = await waitingApproval(owner);
+      const page = await fetch(`${base}/approvals/${id}?view=after`, { headers: { cookie: owner } });
+      expect(await page.text()).toContain('data-layer="after"');
+      await approveOnPage(owner, id);
+    }
+    const saved = await applying;
     expect(saved).toMatchObject({ status: "saved" });
     return saved;
   };
   try {
-    const made = await save(await run('branches.create(ctx, { name: "Coordination", from: "main" });'));
+    const made = await save(await run('branches.create(ctx, { name: "Coordination", from: "main" });'), "assistant");
     const branch = (made.branch as { id: string }).id;
     const duct = `routes.along(ctx, {
       id: "sample-duct", level: ctx.model.levels()[0].id, domain: "duct", size: routes.round(units.mm(150)),
@@ -2325,7 +2748,7 @@ test("a pinned branch IFC report checks saved geometry and revalidates before pu
     const sheet = `const plan = documents.planView(ctx, { name: "Branch plan", level: ctx.model.levels()[0].id });
       const sheet = documents.sheet(ctx, { number: "M-101", name: "Branch plan" });
       documents.place(ctx, sheet, plan, { x: units.mm(250), y: units.mm(250) });`;
-    await save(await run(duct + sheet, branch));
+    await save(await run(duct + sheet, branch), "plan");
     const report = 'ctx.report("hits", checks.clashes(ctx, { scope: "all", includeLinked: true }).flatMap(f => (f.linked ?? []).map(l => l.globalId)));';
     // The edit above read the proposal with reads.all: its preview, its apply and the approved save each rechecked Main's registration.
     expect(verify).toHaveBeenCalledTimes(3);
@@ -2344,7 +2767,7 @@ test("a pinned branch IFC report checks saved geometry and revalidates before pu
     const pinnedEdit = await run(duct.replace("sample-duct", "second"), branch, [revision]);
     expect(pinnedEdit).toMatchObject({ status: "previewed", linked_revisions: [revision], apply_with: { args: { linked_revisions: [revision] } } });
     verify.mockClear();
-    await save(pinnedEdit);
+    await save(pinnedEdit, "plan");
     // After the apply's own run, and again once the person has approved.
     expect(verify).toHaveBeenCalledTimes(2);
     const proof = 'documents.renderSheet(ctx, "M-101", { maxPx: 512 });';
@@ -2403,7 +2826,7 @@ test("a proposal and a proposal of a proposal read Main's linked IFC for edits, 
   app = createApp(config(port), {
     editor: false, scripts, storage: context => ({
       ...createLocalWebStorage(context),
-      ifc: { surfaces: hostedSurfaces(async () => refs, read), open: async () => null, reap: async () => {}, change: async () => null,
+      ifc: { registrationEmpty: async () => refs.length === 0, surfaces: hostedSurfaces(async () => refs, read), open: async () => null, reap: async () => {}, change: async () => null,
         plans: async () => { throw new Error("Unexpected plan read"); },
         isCurrentSource: async () => { throw new Error("Unexpected source download"); },
         panel: async () => { throw new Error("Unexpected panel read"); }, session: async () => [] },
@@ -2668,31 +3091,31 @@ test("a script lists which elements and fields conflict on a model pull request,
     expect((await app!.models.head(projectId)).revision).toBe(mainHead);
     expect((await app!.models.headFor(projectId, made.branch.modelId))!.revision).toBe(branchHead);
 
-    // Proposing the branch again is refused at the preview, before any approval is asked: the request
-    // exists, and submitting its latest revisions is its author's or the owner's click in the editor.
+    // Proposing the submitted pair again is refused before an approval is requested.
     const onBranch = { project_id: HOSTED_PROJECT_ID, model_id: made.branch.modelId };
     const propose = { source: `import { defineScript, branches } from "@permitzip/bim-script";
       export default defineScript({ kind: "layout", reads: {}, parameters: {}, run(ctx) { branches.proposeMerge(ctx, { summary: "Again" }); } });` };
     const refusedWhileConflicting = await call(client, "bim_run_script", { ...onBranch, script: propose });
     expect(refusedWhileConflicting).toMatchObject({ status: "has_issues", nothing_changed: true });
     expect(refusedWhileConflicting.apply_with).toBeUndefined();
-    expect(refusedWhileConflicting.message).toBe("No proposal was made. This branch already has pull request #1. " +
-      "Its author or the model owner updates it in the editor: open it under Pull requests and choose “Submit current revisions for review”. " +
-      `A script reads its blockers and conflicts with reads: { pullRequests: "${pull.id}" } and pullRequests.conflicts(ctx).`);
+    expect(refusedWhileConflicting.message).toContain("already has the latest revisions");
 
-    // The conflict is fixed with an ordinary edit on the branch. The live read then lists nothing in conflict and
-    // says what remains; proposing still names the person's step instead of submitting it.
+    // Accepting the parent name leaves no differences to submit.
     expect(await branch.edit({ type: "update_level", levelId: "upper", name: "Level 2" },
       { idempotencyKey: "conflict-fix" })).toMatchObject({ status: "saved" });
-    const fixedHead = (await app!.models.headFor(projectId, made.branch.modelId))!.revision;
     const afterFix = await call(client, "bim_run_script", { ...target, script: { source } });
     expect(afterFix).toMatchObject({ status: "reported", report: [
       { value: ["The author or owner must submit the latest revisions for approval."] }, { value: [] },
     ] });
-    const refusedAfterFix = await call(client, "bim_run_script", { ...onBranch, script: propose });
-    expect(refusedAfterFix).toMatchObject({ status: "has_issues", nothing_changed: true });
-    expect(refusedAfterFix.message).toContain("“Submit current revisions for review”");
-    expect(refusedAfterFix.apply_with).toBeUndefined();
+    const empty = await call(client, "bim_run_script", { ...onBranch, script: propose });
+    expect(empty).toMatchObject({ status: "has_issues", nothing_changed: true, message: expect.stringContaining("no changes to merge") });
+    // An additional change allows a fresh comparison without submitting it.
+    expect(await branch.edit({ type: "create_level", levelId: "roof", name: "Roof", elevationMm: 8000 },
+      { idempotencyKey: "add-roof" })).toMatchObject({ status: "saved" });
+    const fixedHead = (await app!.models.headFor(projectId, made.branch.modelId))!.revision;
+    const ready = await call(client, "bim_run_script", { ...onBranch, script: propose });
+    expect(ready).toMatchObject({ status: "previewed", approval: "ask_every_time", nothing_changed: true,
+      proposal: { branch_head: fixedHead, refreshes: pull.id, pull_version: pull.version, conflicts: [] } });
     // Nothing a script did submitted, approved or merged: the stored request still describes the first revisions.
     const stored = await fetch(base + "/api/hosted/merges", {
       method: "POST", headers: { cookie: owner, origin: base, "x-merge-user": principal.id, "content-type": "application/json" },

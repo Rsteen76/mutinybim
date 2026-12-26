@@ -5,7 +5,9 @@ import type { Primitive } from "../drawing/sheet";
 import type { Vec2 } from "../types";
 import { scheduleColumnPin, type ScheduleColumnDef, type ScheduleDefinitionV2, type StaticScheduleAlign } from "./definition";
 import { openScheduleWithFallback, ScheduleDefinitionError, scheduleProfile, type ScheduleEngineContext, type ScheduleModel } from "./engine/session";
-import { SCHEDULE_VARIES_TEXT, type CellValue, type ColumnValues, type RowGroup, type RowSet, type RowSetColumn } from "./engine/types";
+import { scheduleRowsOf } from "./rows";
+import { cellAt } from "./engine/column-values";
+import { SCHEDULE_VARIES_TEXT, type CellValue, type RowGroup, type RowSet, type RowSetColumn } from "./engine/types";
 import { drawFormTable, formTable, type FormTable } from "./forms/layout";
 import { builtinFormTemplate, formScheduleRow } from "./forms/evaluate";
 import type { FormScheduleDefinition } from "./forms/types";
@@ -64,19 +66,6 @@ interface PaperColumn {
   readonly child?: { readonly expandId: string; readonly column: RowSetColumn };
   /** Footer / grand total text from a totals record. */
   readonly total?: (totals: ReadonlyMap<string, Measure | null>) => string;
-}
-
-function cellAt(col: ColumnValues | undefined, i: number): CellValue {
-  if (!col) return null;
-  if (col.type === "quantity") {
-    const v = col.values[i] ?? Number.NaN;
-    return Number.isNaN(v) ? null : v;
-  }
-  if (col.type === "boolean") {
-    const v = col.values[i] ?? -1;
-    return v === -1 ? null : v === 1;
-  }
-  return col.values[i] ?? null;
 }
 
 /**
@@ -326,7 +315,7 @@ function problemTable(def: ScheduleDefinitionV2, messages: readonly string[]): S
  * schedule: its bare column names keep their v1 reading.
  */
 function buildPaperRows(model: ScheduleModel, def: ScheduleDefinitionV2, ctx: ScheduleEngineContext): RowSet {
-  return openScheduleWithFallback(model, def, ctx).rows();
+  return ctx === PAPER_CONTEXT ? scheduleRowsOf(model, def).rows : openScheduleWithFallback(model, def, ctx).rows();
 }
 
 /** The schedule as it prints, at this model state. */

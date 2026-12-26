@@ -1,4 +1,4 @@
-import { FOOT_CUTS, IMPORT_OBJECT_EVIDENCE_PER_OUTCOME, MATERIAL_ID_KEY, OUTLINE_WITH_HOLES, TOP_CUTS, paramUnitBinding, recordImportObjectEvidence, runSizeSchema, type ImportFeature, type ImportGroup, type ImportGroupLink, type ImportGroupStated, type ImportPort, type ImportPortSize, type ImportProduct, type ImportSource, type ImportStorey, type ImportUnreadableObject, type ImportValue, type ImportValueParameter, type ImportValueSets, type IfcKeptMeasure, type IfcKeptProperty, type IfcKeptQuantityKind, type IfcKeptScalar, type IfcKeptSet, type IfcKeptValue, type ParamValue, type ImportPoint } from "@permitzip/bim-kernel";
+import { FOOT_CUTS, IMPORT_OBJECT_EVIDENCE_PER_OUTCOME, MATERIAL_ID_KEY, OUTLINE_WITH_HOLES, TOP_CUTS, paramUnitBinding, recordImportObjectEvidence, runSizeSchema, type ImportFeature, type ImportGroup, type ImportGroupLink, type ImportGroupStated, type ImportPort, type ImportPortSize, type ImportProduct, type ImportSource, type ImportStorey, type ImportUnreadableObject, type ImportValue, type ImportValueParameter, type ImportValueSets, type IfcKeptMeasure, type IfcKeptProperty, type IfcKeptQuantityKind, type IfcKeptScalar, type IfcKeptSet, type IfcKeptValue, type ParamValue, type ImportPoint, type ImportMesh } from "@permitzip/bim-kernel";
 import { UNITS, parameterUnit, fromCanonical, fromSI, isUnitCode, measure, toSI, unitAllowed, type Measure, type Quantity, type UnitCode } from "@permitzip/bim-units";
 import { isIfcGuid } from "../guid";
 import { boxClass, generalEntitiesOf, isPhysicalEntity, PIECED_ENTITIES } from "../mapping";
@@ -9,12 +9,13 @@ import { ENVELOPE_THERMAL_PSET, GLAZING_AUXILIARY, GLAZING_PSET, LEGACY_GLAZING_
 import { isParameterKeysSet, parameterKeys, type KeyCandidate } from "../parameter-keys";
 import { CONNECTOR_KIND, CONNECTOR_SET, RATED_VOLTAGES, UNMAPPED_PARAMETER_SET, baselinePartParameter } from "../properties";
 import { fileUnitCode, isRatioMeasure, measureOf, unitTypeOfMeasure } from "../units";
-import { ifcEntityName, isInstantiableEntity, ownAttributes, type StatedEnumAttribute } from "../schema-ifc4x3";
+import { ifcEntityName, isInstantiableEntity, ownAttributes, turnedOperation, type StatedEnumAttribute } from "../schema-ifc4x3";
 import { specificEntityOf } from "./legacy-entities";
-import { GeometryReader, apply, boundsIn, boundsOf, compose, hostFrame, type Frame } from "./geometry";
+import { GeometryReader, IDENTITY, apply, boundsIn, boundsOf, compose, hostFrame, type Frame } from "./geometry";
 import { boxEvidence, pieceEvidence } from "./box-evidence";
 import { hasGlazedLeaf, stylesByItem } from "./glazed-leaf";
 import { isLayerMaterial, readMaterialLayers } from "./material-layers";
+import { readOneMaterial } from "./material-style";
 
 /**
  * Read a linked IFC model into the importer's neutral products (round 9
@@ -163,6 +164,17 @@ const PORT_LENGTHS: ReadonlySet<string> = new Set(["NominalWidth", "NominalHeigh
 
 /** The unit a connector counts its design flow in, by what it connects to: what the exporter writes `VolumetricFlowRate` from. */
 const PORT_FLOW_UNIT: Readonly<Record<string, UnitCode>> = { duct: "cfm", pipe: "gpm" };
+
+/**
+ * A pipe connector whose system counts something other than gallons per minute: the exporter writes its number as the
+ * property a pipe carries it in (#1315). Fixture units are plain numbers; a gas load is a power, read back as MBH.
+ */
+const PORT_PIPE_LOADS: readonly { readonly name: string; readonly unit: UnitCode | null }[] = [
+  { name: "SupplyFixtureUnits", unit: null },
+  { name: "DrainageFixtureUnits", unit: null },
+  { name: "GasLoad", unit: "MBH" },
+];
+const PORT_PIPE_LOAD_SETS: ReadonlySet<string> = new Set(["MutinyBIM_FixtureUnits", "MutinyBIM_Run"]);
 
 const SI_PREFIX: Readonly<Record<string, number>> = {
   EXA: 1e18, PETA: 1e15, TERA: 1e12, GIGA: 1e9, MEGA: 1e6, KILO: 1e3, HECTO: 1e2, DECA: 10,
@@ -451,6 +463,13 @@ function openingEnum(entity: "IfcDoor" | "IfcWindow", occurrence: ReadEntity, ty
   return stated ? { [row.attribute]: stated } : undefined;
 }
 
+/** The height a storey states for its floor (`Elevation`), mm; null when it states none, or something that isn't a number. */
+function statedElevation(storey: ReadEntity, scale: number): number | null {
+  const v = value(storey.args[9]);
+  const mm = typeof v === "number" ? v * scale : NaN;
+  return Number.isFinite(mm) ? mm : null;
+}
+
 export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource {
   const file = readStep(text);
   const boxSchema = file.schemas.length === 1 ? file.schemas[0]?.toUpperCase() : undefined;
@@ -486,7 +505,13 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
   const storeys: ImportStorey[] = all("IFCBUILDINGSTOREY").flatMap((s) => {
     const id = globalIdOf(s);
     if (!id) return [];
-    return [{ sourceId: id, name: str(s.args[2]) ?? str(s.args[7]) ?? "Storey", elevationMm: apply(world(s.args[5]), { x: 0, y: 0, z: 0 }).z }];
+    // A storey the file doesn't place, or places in a way that can't be read, has no placed height to compare.
+    const stated = geo.placementUnread(s.args[5]) === null ? statedElevation(s, scale) : null;
+    const offsetMm = stated === null ? NaN : geo.placement(s.args[5]).o.z - stated;
+    return [{
+      sourceId: id, name: str(s.args[2]) ?? str(s.args[7]) ?? "Storey", elevationMm: apply(world(s.args[5]), { x: 0, y: 0, z: 0 }).z,
+      ...(stated !== null && Number.isFinite(offsetMm) ? { stated: { elevationMm: stated, offsetMm } } : {}),
+    }];
   });
   const storeyIds = new Set(all("IFCBUILDINGSTOREY").map((s) => s.id));
   const parent = new Map<number, number>();
@@ -639,10 +664,20 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
   const addFeature = (host: number, kind: ImportFeature["kind"], feature: ReadEntity | undefined) => {
     // Placed on a grid or alignment, or under one, where it cuts can't be told: no points, so its host stays linked.
     const frame = feature && geo.placementUnread(feature.args[5]) === null ? world(feature.args[5]) : null;
-    const points = feature && frame ? geo.readShape(feature.args[6], frame).points : [];
+    const shape = feature && frame ? geo.readShape(feature.args[6], frame) : null;
+    const points = shape?.points ?? [];
     const volume = feature && frame ? geo.solidVolume(feature.args[6], frame) : null;
     const features = featuresIn.get(host) ?? [];
-    features.push({ kind, points, ...(volume !== null ? { volume } : {}) });
+    const sourceId = feature ? globalIdOf(feature) : null;
+    const tag = feature ? str(feature.args[7])?.trim() : undefined;
+    const objectType = feature ? str(feature.args[4])?.trim() : undefined;
+    // Its own body, for a rule that brings it in as a hole of the host's: only when every solid of it was read.
+    const traced = shape && shape.unread === null && !shape.holed && !shape.topCut && !shape.footCut && shape.extrusions.length > 0 ? shape.extrusions : null;
+    features.push({
+      kind, points, ...(volume !== null ? { volume } : {}),
+      ...(sourceId ? { sourceId } : {}), ...(tag ? { tag } : {}), ...(objectType ? { objectType } : {}),
+      ...(traced ? { extrusions: traced } : {}),
+    });
     featuresIn.set(host, features);
   };
   const samePoint = (a: ImportPoint, b: ImportPoint): boolean => Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6 && Math.abs(a.z - b.z) < 1e-6;
@@ -1287,19 +1322,21 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
    * the project's). A plain value, or a bounded value's set point (else its two bounds when they agree). Many ports
    * may share one set.
    */
-  const portSets = (pid: number): ReadEntity[] =>
+  /** A port's standard property sets, or the sets named in `named`. */
+  const portSets = (pid: number, named?: ReadonlySet<string>): ReadEntity[] =>
     (psetsOf.get(pid) ?? []).flatMap((p) => {
       const set = file.entities.get(p);
-      return set?.type === "IFCPROPERTYSET" && (str(set.args[2]) ?? "").startsWith(PORT_SETS) ? [set] : [];
+      const name = set?.type === "IFCPROPERTYSET" ? (str(set.args[2]) ?? "") : null;
+      return set && name !== null && (named ? named.has(name) : name.startsWith(PORT_SETS)) ? [set] : [];
     });
   /** What a port's standard property sets say it connects to, when they all say the same. Null: none says, or they disagree. */
   const portSetConnects = (pid: number): string | null => {
     const said = new Set(portSets(pid).flatMap((set) => PORT_SET_CONNECTS.find(([end]) => (str(set.args[2]) ?? "").endsWith(end))?.[1] ?? []));
     return said.size === 1 ? ([...said][0] ?? null) : null;
   };
-  const portNumbers = (pid: number): ReadonlyMap<string, { readonly value: number; readonly unit: ReadEntity | undefined; readonly named: boolean }> => {
+  const portNumbers = (pid: number, named?: ReadonlySet<string>): ReadonlyMap<string, { readonly value: number; readonly unit: ReadEntity | undefined; readonly named: boolean }> => {
     const out = new Map<string, { value: number; unit: ReadEntity | undefined; named: boolean }>();
-    for (const set of portSets(pid)) {
+    for (const set of portSets(pid, named)) {
       for (const propId of refs(set.args[4])) {
         const prop = file.entities.get(propId);
         const key = prop ? str(prop.args[0]) : null;
@@ -1356,7 +1393,7 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
     return value;
   };
   /** A port's opening, and the numbers it is rated at, from the standard port property sets. */
-  const portFacts = (pid: number, domain: string | null): Pick<ImportPort, "size" | "rated" | "values" | "systemKind"> => {
+  const portFacts = (pid: number, domain: string | null): Pick<ImportPort, "size" | "rated" | "flowIsRate" | "values" | "systemKind"> => {
     const numbers = portNumbers(pid);
     const length = (key: string): number | undefined => {
       const n = PORT_LENGTHS.has(key) ? numbers.get(key) : undefined;
@@ -1365,8 +1402,8 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
       const perUnit = n.named ? lengthUnitScale(file, n.unit) : scale;
       return perUnit === null ? undefined : n.value * perUnit;
     };
-    const inSI = (key: string, type: string): number | undefined => {
-      const n = numbers.get(key);
+    const inSI = (key: string, type: string, from = numbers): number | undefined => {
+      const n = from.get(key);
       if (!n) return undefined;
       const factor = n.named ? siFactor(file, n.unit) : projectUnit(type);
       return factor === null ? undefined : n.value * factor;
@@ -1383,14 +1420,25 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
     const rated: Record<string, number> = {};
     const flowUnit = PORT_FLOW_UNIT[domain ?? ""];
     const flow = flowUnit ? inSI("VolumetricFlowRate", "VOLUMETRICFLOWRATEUNIT") : undefined;
+    // A pipe port's volume rate is in gallons per minute, which only some systems count its flow in (#1315).
+    const flowIsRate = domain === "pipe" && flowUnit !== undefined && flow !== undefined;
     if (flowUnit && flow !== undefined) rated.flow = Math.round(fromSI(flow, flowUnit) * 1e6) / 1e6;
+    else if (domain === "pipe") {
+      const loads = portNumbers(pid, PORT_PIPE_LOAD_SETS);
+      for (const load of PORT_PIPE_LOADS) {
+        const n = load.unit ? inSI(load.name, "POWERUNIT", loads) : loads.get(load.name)?.value;
+        if (n === undefined) continue;
+        rated.flow = Math.round((load.unit ? fromSI(n, load.unit) : n) * 1e6) / 1e6;
+        break;
+      }
+    }
     const volts = inSI("Voltage", "ELECTRICVOLTAGEUNIT");
     if (volts !== undefined) rated.voltage = Math.round(volts * 1e6) / 1e6;
     const poles = domain === "electrical" ? portPoles(pid) : null;
     if (poles !== null) rated.poles = poles;
     const ratings = domain === "electrical" ? portText(pid, RATED_VOLTAGES) : undefined;
     const systemKind = portText(pid, CONNECTOR_KIND);
-    return { size, ...(systemKind !== undefined ? { systemKind } : {}), ...(Object.keys(rated).length > 0 ? { rated } : {}), ...(ratings ? { values: { [RATED_VOLTAGES]: ratings } } : {}) };
+    return { size, ...(systemKind !== undefined ? { systemKind } : {}), ...(Object.keys(rated).length > 0 ? { rated } : {}), ...(flowIsRate ? { flowIsRate } : {}), ...(ratings ? { values: { [RATED_VOLTAGES]: ratings } } : {}) };
   };
   const readPort = (pid: number): ImportPort[] => {
     const port = file.entities.get(pid);
@@ -1554,6 +1602,8 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
     const storedRun = pipe ? sets.MutinyBIM_Run : undefined;
     const fittingMake = fittingMakeOf(sets, ownSets?.values ?? []);
     const lineFace = lineFaceOf(sets[PLACEMENT_SET]);
+    const roll = sets[PLACEMENT_SET]?.RollDeg;
+    const lateral = sets[PLACEMENT_SET]?.Lateral;
     const topStorey = sets[PLACEMENT_SET]?.TopStorey;
     const materialId = sets[UNMAPPED_PARAMETER_SET]?.[MATERIAL_ID_KEY] ?? sets.MutinyBIM_Type?.[MATERIAL_ID_KEY];
     const lengths = readLengths([...(type ? refs(type.args[5]) : []), ...(psetsOf.get(e.id) ?? [])]);
@@ -1584,6 +1634,7 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
       ? readMaterialLayers(file, ownLayers ?? (typeLayers as number), ownLayers !== undefined ? "occurrence" : "type", frame,
         [...shape.extrusions.flatMap((x) => x.base.flatMap((q) => [q, { x: q.x + x.along.x, y: q.y + x.along.y, z: q.z + x.along.z }])), ...shape.points], scale) ?? undefined
       : undefined;
+    const oneMaterial = materialLayers ? undefined : readOneMaterial(file, e.id, type?.id);
     // Dedicated rules can place a whole from mesh or box points alone. Use the same
     // shape reading, including mapped fallback, even when no representation is named Body.
     if (hasShape && wholes.has(e.id) && isPhysicalEntity(entity)) drawnWholes.add(e.id);
@@ -1595,7 +1646,18 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
     // A body of several separate solids, each traced on its own, for the classes that come in as their pieces.
     const pieces = !evidence && physical && !openings && PIECED_ENTITIES.has(entity) && local && geo.readsLocalPlacement(placementRef)
       ? pieceEvidence(geo, frame, scale, e.args[6]) : undefined;
-    const partExportClass = (evidence || pieces) && boxSchema && !uncertainType.has(e.id) ? partClassOf(e, entity, type, boxSchema) : undefined;
+    // A body that is one free-form mesh: its triangles in the product's own frame (`ImportGeometry.mesh`), for a rule
+    // that keeps it as a mesh file when no exact simple solid fits (its faces, as box evidence, are tried first). A
+    // product with no body reads its type's map.
+    const typeMesh = (t: ReadEntity): ImportMesh | null => {
+      const maps = refs(t.args[6]);
+      const map = maps.length === 1 ? file.entities.get(maps[0] as number) : undefined;
+      return map ? geo.readMappedMesh(map.args[1], geo.axis2(map.args[0])) : null;
+    };
+    const mesh = physical && !openings && local && shape.unread === "a mesh" && !pieces
+      ? geo.readMesh(e.args[6], IDENTITY) ?? (e.args[6]?.kind !== "ref" && type ? typeMesh(type) : null) ?? undefined
+      : undefined;
+    const partExportClass = (evidence || pieces || mesh) && boxSchema && !uncertainType.has(e.id) ? partClassOf(e, entity, type, boxSchema) : undefined;
     const typeFamily = type?.type.endsWith("TYPE") ? str(type.args[TYPE_OWN_START - 1])?.trim() : null;
     products.push({
       sourceId,
@@ -1623,20 +1685,25 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
       ...(openings > 0 ? { openings } : {}),
       ...(featuresIn.has(e.id) ? { features: featuresIn.get(e.id) } : {}),
       groupIds: groupsOf.get(e.id) ?? [],
-      geometry: { extrusions: shape.extrusions, bounds: boundsOf(shape.points), unread: shape.unread ?? (shape.topCut ? TOP_CUTS : shape.footCut ? FOOT_CUTS : shape.holed ? OUTLINE_WITH_HOLES : null), ...(evidence ? { boxEvidence: evidence } : {}), ...(pieces ? { pieces } : {}) },
+      geometry: { extrusions: shape.extrusions, bounds: boundsOf(shape.points), unread: shape.unread ?? (shape.topCut ? TOP_CUTS : shape.footCut ? FOOT_CUTS : shape.holed ? OUTLINE_WITH_HOLES : null), ...(evidence ? { boxEvidence: evidence } : {}), ...(pieces ? { pieces } : {}), ...(mesh ? { mesh } : {}) },
       placement: local ? { origin: frame.o, xAxis: frame.x, zAxis: frame.z, bounds: boundsIn(frame, shape.points) } : null,
       ...(lineFace ? { lineFace } : {}),
+      ...(roll === undefined ? {} : { lineRoll: typeof roll === "number" && (lateral === "center" || lateral === "left" || lateral === "right")
+        ? { degrees: roll, lateral } : null }),
       ...(axisOnly ? { memberAxis: axis ? {
         ends: axis,
         ...(axisWidth !== undefined ? { widthMm: fromSI(axisWidth, "mm") } : {}),
         ...(axisDepth !== undefined ? { depthMm: fromSI(axisDepth, "mm") } : {}),
       } : null } : {}),
-      ...(sets[PLACEMENT_SET]?.SectionSource === "Catalogue" ? { catalogueProfile: true } : {}),
+      ...(["Catalogue", "Stated"].includes(String(sets[PLACEMENT_SET]?.SectionSource)) ? { catalogueProfile: true } : {}),
       ...(entity === "IfcColumn" && typeof topStorey === "string" && topStorey ? { topStoreyId: topStorey } : {}),
       ...(statedClassId ? { statedClassId } : {}),
       properties: sets,
       ...(keptSets.length > 0 ? { keptSets } : {}),
       ...(enumAttributes ? { enumAttributes } : {}),
+      ...(sets[PLACEMENT_SET]?.OpensToward === "+Y" ? { opensTowardY: true } : {}),
+      ...(entity === "IfcDoor" ? { turnedEnumAttributes: enumAttributes?.OperationType
+        ? { ...enumAttributes, OperationType: { ...enumAttributes.OperationType, value: turnedOperation(enumAttributes.OperationType.value) } } : {} } : {}),
       ...(entity === "IfcStairFlight" ? { measuredAttributes: flightAttributes(e, scale), ...(revitFeet(e) ? { measuredAttributeAlternatives: [flightAttributes(e, REVIT_FOOT_MM)] } : {}) } : {}),
       ...(opening && Object.keys(opening.ratios).length > 0 ? { ratios: opening.ratios } : {}),
       ...(opening && Object.keys(opening.measured).length > 0 ? { measuredProperties: opening.measured } : {}),
@@ -1651,6 +1718,7 @@ export function readIfcSource(text: string, opts: IfcReadOptions): ImportSource 
       material,
       ...(typeof materialId === "string" && materialId.trim() ? { materialId: materialId.trim() } : {}),
       ...(materialLayers ? { materialLayers } : {}),
+      ...(oneMaterial ? { oneMaterial } : {}),
       ...(runSizing ? { runSizing } : {}),
       ports,
       ...(parts.length > 0 ? { parts } : {}),

@@ -4,7 +4,7 @@ import {
   scale, signedPolygonArea, statedBeamDimensions, sub, tiltedZ, unit, type BimElement, type ElementKindItem, type Vec2,
 } from "@permitzip/bim-kernel";
 import { aabbOfPoints, aabbOverlap, elementShape, loftConvex, penetration } from "@permitzip/bim-lint";
-import { asRoof, roofFacets } from "./kinds";
+import { asRoof, roofBlocks, roofFacets } from "./kinds";
 
 export const RAFTER_INSULATION_KIND = "architecture.rafter_insulation";
 export const INSULATION_THICKNESS = "architecture.insulation_thickness_mm";
@@ -89,7 +89,13 @@ function fit(elements: Elements, levelId: string, outline: readonly Vec2[], valu
   if (!roof || level?.kind !== "level" || roof.levelId !== levelId) return "Choose a roof and its level.";
   const facets = roofFacets(roof);
   const index = values["architecture.facet_index"] ?? (facets.length === 1 ? 0 : undefined);
-  const face = typeof index === "number" && Number.isInteger(index) && facets[index];
+  // A level bay can cross drainage zones below their common minimum elevation.
+  // Each zone rises from the roof datum. This lower bound proves clearance only.
+  // The checks below still require level rafter undersides and the entire body below that bound.
+  const acrossZones = index === undefined && roof.zones && facets.length > 1;
+  const face = acrossZones
+    ? { outline: roof.outline, low: { x: 0, y: 0 }, rise: { x: 0, y: 0 } }
+    : typeof index === "number" && Number.isInteger(index) && facets[index];
   if (!face) return "Specify one valid roof facetIndex, starting at zero.";
   const material = values[MATERIAL_ID_KEY], thickness = values[INSULATION_THICKNESS];
   if (typeof material !== "string" || !materialOf(material)) return "Choose a registered material for the insulation.";
@@ -117,7 +123,9 @@ function fit(elements: Elements, levelId: string, outline: readonly Vec2[], valu
     }
   }
   if (dot(sub(q, p), sub(r, s)) <= 0) return "The start and end edges cross. Match their endpoint order.";
-  if (!covered(outline, face.outline) || !covered(outline, roof.outline) || hostVoidsOf(elements, roof.id).length)
+  const crossesOpening = roof.holes?.length &&
+    Math.abs(signedPolygonArea(outline)) - roofBlocks(outline, roof.holes).reduce((sum, b) => sum + Math.abs(signedPolygonArea(b)), 0) > 0.01;
+  if (!covered(outline, face.outline) || !covered(outline, roof.outline) || crossesOpening || hostVoidsOf(elements, roof.id).length)
     return "Keep both edges inside one roof facet without openings.";
 
   const baseOffsetMm = tiltedZ(a.block.z0, a.block.tilt0, p) - level.elevationMm;
@@ -127,11 +135,11 @@ function fit(elements: Elements, levelId: string, outline: readonly Vec2[], valu
   const top = outline.map(pt => ({ ...pt, z: tiltedZ(block.z1, block.tilt1, pt) }));
   for (const { block: beam } of [a, b]) {
     if (bottom.some(pt => Math.abs(pt.z - tiltedZ(beam.z0, beam.tilt0, pt)) > EPS))
-      return "Both rafter undersides must share one plane parallel to the roof facet.";
+      return acrossZones ? "For sloping rafters choose one slope zone by its facetIndex." : "Both rafter undersides must share one plane parallel to the roof facet.";
     if (block.z1 - block.z0 > beam.z1 - beam.z0 + EPS) return "Reduce the insulation thickness to fit the rafter depth.";
   }
   if (top.some(pt => pt.z > tiltedZ(level.elevationMm + roof.baseOffsetMm, { at: face.low, rise: face.rise }, pt) + EPS))
-    return "The insulation reaches into the roof. Check the thickness and rafter elevations.";
+    return acrossZones ? "Keep a level bay below the lowest roof elevation or choose one slope zone by its facetIndex." : "The insulation reaches into the roof. Check the thickness and rafter elevations.";
 
   // Check other framing at commit time too, including a beam added since preview.
   const solid = loftConvex(bottom, top);
@@ -146,7 +154,7 @@ function fit(elements: Elements, levelId: string, outline: readonly Vec2[], valu
 }
 
 export const RAFTER_INSULATION_ROW: ElementKindItem = {
-  kind: RAFTER_INSULATION_KIND, label: "Rafter insulation", nature: "physical", newForOlderPeers: true,
+  kind: RAFTER_INSULATION_KIND, label: "Rafter insulation", nature: "physical", play: { fields: ["levelId", "outline", "baseOffsetMm", "rise"] }, newForOlderPeers: true,
   shape: {
     fields: [{ name: "levelId", form: "id" }, { name: "outline", form: "points" }, { name: "baseOffsetMm", form: "number" }, { name: "rise", form: "point" }],
     points: el => read(el)?.outline ?? [],

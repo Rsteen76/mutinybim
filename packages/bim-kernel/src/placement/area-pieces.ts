@@ -32,11 +32,58 @@ export function signedPolygonArea(points: readonly PlanPoint[]): number {
   if (!origin) return 0;
   let twice = 0;
   for (let i = 2; i < points.length; i++) {
-    const a = points[i - 1]!;
-    const b = points[i]!;
+    const a = points[i - 1];
+    const b = points[i];
+    if (!a || !b) throw new RangeError("Missing vertex in polygon.");
     twice += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
   }
   return twice / 2;
+}
+
+/** Keep the nonnegative side of a line in a convex ring. A vertex on the
+ * line is emitted once. Callers choose the plane and their own cleanup tolerance. */
+export function clipConvexHalfPlane(ring: readonly PlanPoint[], side: (p: PlanPoint) => number): PlanPoint[] {
+  if (ring.length < 3) return [];
+  const out: PlanPoint[] = [];
+  const first = ring[0];
+  if (!first) throw new RangeError("Missing vertex in subject polygon.");
+  const start = side(first);
+  let p = first;
+  let sp = start;
+  for (let i = 1; i <= ring.length; i++) {
+    const q = i === ring.length ? first : ring[i];
+    if (!q) throw new RangeError("Missing vertex in subject polygon.");
+    const sq = i === ring.length ? start : side(q);
+    if (sp >= 0) out.push(p);
+    if ((sp > 0 && sq < 0) || (sp < 0 && sq > 0)) {
+      const t = sp / (sp - sq);
+      out.push({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
+    }
+    p = q;
+    sp = sq;
+  }
+  return out;
+}
+
+/** The ring two convex polygons share (Sutherland-Hodgman clip of one by the other). Empty when they share none. */
+export function convexIntersection(subject: readonly PlanPoint[], clip: readonly PlanPoint[]): readonly PlanPoint[] {
+  if (subject.length < 3 || clip.length < 3) return [];
+  const sign = Math.sign(signedPolygonArea(clip));
+  if (!sign) return [];
+  let out: readonly PlanPoint[] = subject;
+  for (let i = 0; i < clip.length && out.length > 0; i++) {
+    const a = clip[i];
+    const b = clip[(i + 1) % clip.length];
+    if (!a || !b) throw new RangeError("Missing vertex in clipping polygon.");
+    const side = (p: PlanPoint) => sign * ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x));
+    out = clipConvexHalfPlane(out, side);
+  }
+  return out;
+}
+
+/** Area shared by two convex polygons. */
+export function convexIntersectionArea(subject: readonly PlanPoint[], clip: readonly PlanPoint[]): number {
+  return Math.abs(signedPolygonArea(convexIntersection(subject, clip)));
 }
 
 /** Cut lines closer than this are one line (mm): no sliver pieces from corners that differ by rounding. */
@@ -148,8 +195,9 @@ export function areaConvexPieces(outline: readonly PlanPoint[], holes: ReadonlyA
       });
       let end = top;
       for (let i = 1; i < active.length; i++) {
-        const a = active[i - 1]!;
-        const b = active[i]!;
+        const a = active[i - 1];
+        const b = active[i];
+        if (!a || !b) throw new RangeError("Missing boundary of an area piece.");
         if (a.ring === b.ring) continue;
         const gap = xAt(b, y) - xAt(a, y);
         const over = xAt(a, top) - xAt(b, top);
@@ -193,4 +241,34 @@ export function areaConvexPieces(outline: readonly PlanPoint[], holes: ReadonlyA
   }
   for (const o of open.values()) close(o, y);
   return pieces;
+}
+
+/** A simple outline extruded over an increasing interval along a common vertical axis. */
+export interface PlanPrism {
+  readonly outline: readonly PlanPoint[];
+  readonly fromMm: number;
+  readonly toMm: number;
+}
+
+/**
+ * Keep the portions of a prism outside the union of all cutters. Split only at
+ * actual changes of depth, then subtract all active outlines in the same pass
+ * so an intersection is removed once, independent of cutter order.
+ */
+export function subtractPlanPrisms(host: PlanPrism, cutters: readonly PlanPrism[]): PlanPrism[] {
+  const spans = cutters.filter((c) => c.fromMm < c.toMm && c.fromMm < host.toMm && c.toMm > host.fromMm);
+  const breaks = new Set([host.fromMm, host.toMm]);
+  for (const c of spans) {
+    breaks.add(Math.max(host.fromMm, c.fromMm));
+    breaks.add(Math.min(host.toMm, c.toMm));
+  }
+  const levels = [...breaks].sort((a, b) => a - b);
+  const out: PlanPrism[] = [];
+  for (const [i, toMm] of levels.entries()) {
+    const fromMm = levels[i - 1];
+    if (fromMm === undefined) continue;
+    const holes = spans.filter((c) => c.fromMm < toMm && c.toMm > fromMm).map((c) => c.outline);
+    for (const outline of areaConvexPieces(host.outline, holes)) out.push({ outline, fromMm, toMm });
+  }
+  return out;
 }

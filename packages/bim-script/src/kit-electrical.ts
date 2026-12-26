@@ -1,6 +1,7 @@
-import { builtinPartType, elementsOfKind, type ModelState, type ParamValue, type PartInstance, type ServiceLink, type ViewElement, type ViewProps } from "@permitzip/bim-kernel";
+import { isReadonlyArray, elementsOfKind, type ModelState, type ParamValue, type ViewElement, type ViewProps } from "@permitzip/bim-kernel";
 import { measureIn, type Measure } from "@permitzip/bim-units";
-import { DEMAND_FACT_NAME } from "@permitzip/bim-calc";
+import { DEMAND_FACT_NAME, type RunResult } from "@permitzip/bim-calc";
+import { schoolLightingMinimum2020 } from "@permitzip/bim-library/bim-calc";
 import type { DemandProfileItem } from "@permitzip/bim-library";
 import { ScriptRunError, type ScriptContext } from "./context";
 import { editElementValues } from "./output";
@@ -193,6 +194,29 @@ export interface EgressLightingCheckSpec {
   }[];
   /** Evaluate only explicit `egressPaths`, skipping auto-derived corridor/stair/exit-discharge zones. */
   readonly explicitOnly?: boolean;
+  /**
+   * Which doors get an exit discharge pad. `"designated"`: the doors whose Designated exit (Openings) value is Yes, read
+   * from the doors in the script's reads (list `"opening"` in `reads.kinds`). An id list: those doors. A listed door that
+   * isn't an exterior ground-floor door is reported as not checked. Absent: every exterior ground-floor door.
+   */
+  readonly exitDoors?: "designated" | readonly string[];
+}
+
+/** The Openings add-on's stored Yes/No "Designated exit" door value (`openings.egress_door`). Only an authored Yes counts. */
+const DESIGNATED_EXIT_KEY = "openings.egress_door";
+
+function designatedExitDoors(ctx: ScriptContext): string[] {
+  return ctx.model
+    .ofKind("opening")
+    .filter((el) => {
+      if (el.kind !== "opening" || el.openingType !== "door") return false;
+      const value = el.values?.[DESIGNATED_EXIT_KEY];
+      if (value == null || (typeof value === "string" && !value.trim())) return false;
+      if (typeof value !== "boolean") throw new Error(`Door ${el.mark || el.id} has an unreadable Designated exit value. Set it to Yes or No before checking egress lighting.`);
+      return value;
+    })
+    .map((el) => el.id)
+    .sort();
 }
 
 export interface PhotometricOverlaySpec {
@@ -222,7 +246,11 @@ export interface InsertDisconnectSpec {
   readonly sourceId?: string;
   /** Optional breaker positions on `sourceId` when creating a new upstream link. */
   readonly positions?: readonly number[];
-  /** Optional circuit rating in amps (defaults to existing circuit rating or 30 A). */
+  /**
+   * Amps the switch must carry (defaults to the existing circuit's rating or 30 A). An existing
+   * circuit keeps its own breaker rating, and the switch covers that too. With `sourceId` and no
+   * circuit yet, this is also the new circuit's breaker.
+   */
   readonly ratingA?: number;
   /** Optional downstream link ID (defaults to `ckt-<disconnectId>-to-<equipmentId>`). */
   readonly downstreamLinkId?: string;
@@ -234,6 +262,8 @@ export interface InsertDisconnectResult {
   readonly typeId: string;
   readonly upstreamLinkId: string | null;
   readonly downstreamLinkId: string;
+  /** What to check: the unit moved off a shared circuit, or the switch's fuses or breaker differ from the rating. */
+  readonly notes: readonly string[];
 }
 
 function asFt(value: Measure | number | undefined): number | undefined {
@@ -263,7 +293,7 @@ function resolveLuminaireIds(
   model: ModelState,
   target: string | PlacedPart | readonly (string | PlacedPart)[],
 ): string[] {
-  const refs = Array.isArray(target) ? target : [target];
+  const refs = isReadonlyArray(target) ? target : [target];
   const ids = new Set<string>();
   for (const r of refs) {
     const id = typeof r === "string" ? r : r.id;
@@ -306,6 +336,7 @@ export interface NodeDemandProfileSpec {
 }
 
 export const electrical = {
+  schoolLightingMinimum2020,
   powerScenario,
   comparePowerVariants,
   /** Review the selected saved fixture distributions and aiming, without exporting any IES text. */
@@ -359,6 +390,19 @@ export const electrical = {
       },
     });
     return item.key;
+  },
+  /** Declares a standby supply on one placed unit. Auto restores classification from the equipment type. */
+  setStandbyRole(ctx: ScriptContext, equipment: string | PlacedPart, role: "auto" | "none" | "ups" | "inverter"): void {
+    const id = typeof equipment === "string" ? equipment : equipment.id;
+    if (!["auto", "none", "ups", "inverter"].includes(role)) throw new ScriptRunError("Choose auto, none, ups or inverter for the standby role.");
+    onWorking(ctx, "electrical.setStandbyRole", model => {
+      const part = model.elements[id];
+      const type = part?.kind === "part" ? model.elements[part.typeId] : null;
+      if (type?.kind !== "part_type" || type.definition.category !== "electrical_equipment") {
+        throw new ScriptRunError("Read the placed electrical equipment and its part type, then give the equipment ID.");
+      }
+    });
+    editElementValues(ctx, [id], { "electrical.standby_role": role === "auto" ? null : role });
   },
   /**
    * Makes a panel, switchboard or transformer name its own demand profile,
@@ -541,6 +585,7 @@ export const electrical = {
       ...(p.polyline ? { polyline: p.polyline.map((pt) => ({ x: asMm(pt.x), y: asMm(pt.y) })) } : {}),
       ...(p.widthFt !== undefined ? { widthFt: p.widthFt } : {}),
     }));
+    const exitDoorIds = spec.exitDoors === "designated" ? designatedExitDoors(ctx) : spec.exitDoors;
     const result = ctx.calc({
       calc: "electrical.photometrics_egress",
       inputs: {
@@ -553,6 +598,7 @@ export const electrical = {
         ...(spec.battery90MinDerate !== undefined ? { battery90MinDerate: spec.battery90MinDerate } : {}),
         ...(egressPaths !== undefined ? { egressPaths } : {}),
         ...(spec.explicitOnly !== undefined ? { explicitOnly: spec.explicitOnly } : {}),
+        ...(exitDoorIds !== undefined ? { exitDoorIds } : {}),
       },
     });
     return result as T;
@@ -561,9 +607,10 @@ export const electrical = {
   /**
    * Runs exterior site lighting photometrics (`electrical.photometrics_site`):
    * parking/walkway footcandle grids on terrain elevation, building shadow occlusion,
-   * property-line light trespass check, IES TM-15 BUG ratings, and exterior fixture schedule.
+   * property-line light trespass check and exterior fixture schedule.
+   * Check the status value for NOT CHECKED when samples are missing.
    */
-  runExteriorPhotometrics<T = unknown>(ctx: ScriptContext, spec: ExteriorPhotometricsSpec = {}): T {
+  runExteriorPhotometrics<T = RunResult>(ctx: ScriptContext, spec: ExteriorPhotometricsSpec = {}): T {
     const gridSpacingFt = asFt(spec.gridSpacing);
     const propertyLineSpacingFt = asFt(spec.propertyLineSpacing);
     return ctx.calc({
@@ -607,121 +654,19 @@ export const electrical = {
   /**
    * Places a local disconnect switch within sight of a piece of HVAC/motor equipment
    * (NEC 440.14 / 430.102) and routes power inline (`panel -> disconnect -> equipment`),
-   * preserving the existing upstream circuit's breaker positions and ratings.
+   * preserving the existing upstream circuit's breaker positions and ratings. A unit on a shared
+   * circuit moves to its own circuit with the same breaker rating.
    */
   insertDisconnect(ctx: ScriptContext, equipmentRef: PlacedPart | string, spec: InsertDisconnectSpec = {}): InsertDisconnectResult {
-    const refId = typeof equipmentRef === "string" ? equipmentRef : equipmentRef.id;
-    const found = onWorking(ctx, "electrical.insertDisconnect", (m) => {
-      const parts = elementsOfKind(m.elements, "part");
-      const part: PartInstance | undefined =
-        parts.find((p) => p.id === refId) ??
-        parts.find((p) => p.mark.trim().toLowerCase() === refId.trim().toLowerCase());
-      if (!part) throw new Error(`Equipment "${refId}" was not found in the model.`);
-      const links = elementsOfKind(m.elements, "service_link");
-      const upstream: ServiceLink | undefined = links.find((l) => l.members.some((mem) => mem.elementId === part.id));
-      const ratingA = spec.ratingA ?? upstream?.electrical?.ratingA ?? 30;
-      const typeId =
-        spec.typeId ??
-        (spec.fused
-          ? ratingA > 60
-            ? "builtin:disconnect-fused-100-480@1"
-            : "builtin:disconnect-fused-60-480@1"
-          : ratingA > 30
-            ? "builtin:disconnect-nf-60-480@1"
-            : "builtin:disconnect-nf-30-480@1");
-      const inModel = m.elements[typeId]?.kind === "part_type";
-      const libraryDef = inModel ? undefined : builtinPartType(typeId)?.definition;
-      return { part, upstream, ratingA, typeId, libraryDef };
+    const { offset, height, ...options } = spec;
+    const plan = ctx.read<{ command: unknown; result: InsertDisconnectResult }>("electrical.disconnect_plan", {
+      ...options, action: "insert", equipment: typeof equipmentRef === "string" ? equipmentRef : equipmentRef.id,
+      ...(offset?.x === undefined ? {} : { dxMm: asMm(offset.x) }),
+      ...(offset?.y === undefined ? {} : { dyMm: asMm(offset.y) }),
+      ...(height === undefined ? {} : { heightMm: asMm(height) }),
     });
-
-    const slug = (found.part.mark.trim() || found.part.id).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "eq";
-    const disconnectId = spec.disconnectId ?? `disc-${slug}`;
-    const mark = spec.mark ?? `SD-${found.part.mark.trim() || found.part.id}`;
-    const dx = spec.offset?.x !== undefined ? asMm(spec.offset.x) : -900;
-    const dy = spec.offset?.y !== undefined ? asMm(spec.offset.y) : 0;
-    const offsetMm = spec.height !== undefined ? asMm(spec.height) : found.part.offsetMm || 1200;
-
-    ctx.edit({
-      type: "place_part",
-      partId: disconnectId,
-      typeId: found.typeId,
-      ...(found.libraryDef ? { partType: found.libraryDef } : {}),
-      levelId: found.part.levelId,
-      position: { x: Math.round(found.part.position.x + dx), y: Math.round(found.part.position.y + dy) },
-      offsetMm: Math.round(offsetMm),
-      mark,
-    });
-
-    let upstreamLinkId: string | null = null;
-    if (found.upstream) {
-      if (found.upstream.members.length === 1) {
-        // Disconnect switches require their own dedicated feeder link (cannot share a circuit
-        // with the downstream load), so replace the single-member link with the same ID,
-        // source, breaker positions, and electrical rating pointing at the disconnect.
-        upstreamLinkId = found.upstream.id;
-        ctx.edit({
-          type: "delete_elements",
-          ids: [found.upstream.id],
-          policy: "cascade",
-        });
-        ctx.edit({
-          type: "create_service_link",
-          linkId: upstreamLinkId,
-          sourceId: found.upstream.source.elementId,
-          ...(found.upstream.source.positions.length > 0 ? { positions: [...found.upstream.source.positions] } : {}),
-          members: [{ elementId: disconnectId }],
-          ...(found.upstream.description ? { description: found.upstream.description } : {}),
-          ...(found.upstream.electrical ? { electrical: found.upstream.electrical } : { electrical: { ratingA: found.ratingA } }),
-        });
-      } else {
-        // Multi-member branch circuit: pull the equipment off the shared circuit and feed the
-        // disconnect on a dedicated feeder from the same source.
-        ctx.edit({
-          type: "remove_link_members",
-          linkId: found.upstream.id,
-          elementIds: [found.part.id],
-        });
-        upstreamLinkId = `ckt-${found.upstream.source.elementId}-to-${disconnectId}`;
-        ctx.edit({
-          type: "create_service_link",
-          linkId: upstreamLinkId,
-          sourceId: found.upstream.source.elementId,
-          ...(spec.positions ? { positions: [...spec.positions] } : {}),
-          members: [{ elementId: disconnectId }],
-          description: `${found.part.mark || found.part.id} (via ${mark})`,
-          electrical: { ratingA: found.ratingA },
-        });
-      }
-    } else if (spec.sourceId) {
-      upstreamLinkId = `ckt-${spec.sourceId}-to-${disconnectId}`;
-      ctx.edit({
-        type: "create_service_link",
-        linkId: upstreamLinkId,
-        sourceId: spec.sourceId,
-        ...(spec.positions ? { positions: [...spec.positions] } : {}),
-        members: [{ elementId: disconnectId }],
-        description: `${found.part.mark || found.part.id} (via ${mark})`,
-        electrical: { ratingA: found.ratingA },
-      });
-    }
-
-    const downstreamLinkId = spec.downstreamLinkId ?? `ckt-${disconnectId}-to-${slug}`;
-    ctx.edit({
-      type: "create_service_link",
-      linkId: downstreamLinkId,
-      sourceId: disconnectId,
-      members: [{ elementId: found.part.id }],
-      description: `${found.part.mark || found.part.id} local feed`,
-      electrical: { ratingA: found.ratingA },
-    });
-
-    return {
-      disconnectId,
-      mark,
-      typeId: found.typeId,
-      upstreamLinkId,
-      downstreamLinkId,
-    };
+    ctx.editSteps(plan.command);
+    return plan.result;
   },
 
   /**
@@ -729,44 +674,11 @@ export const electrical = {
    * direct feed from its upstream panel circuit (preserving breaker positions and ratings).
    */
   removeDisconnect(ctx: ScriptContext, equipmentRef: PlacedPart | string): { readonly removedDisconnectId: string; readonly restoredLinkId: string | null } {
-    const refId = typeof equipmentRef === "string" ? equipmentRef : equipmentRef.id;
-    const found = onWorking(ctx, "electrical.removeDisconnect", (m) => {
-      const parts = elementsOfKind(m.elements, "part");
-      const part =
-        parts.find((p) => p.id === refId) ??
-        parts.find((p) => p.mark.trim().toLowerCase() === refId.trim().toLowerCase());
-      if (!part) throw new Error(`Equipment "${refId}" was not found in the model.`);
-      const links = elementsOfKind(m.elements, "service_link");
-      const downstream = links.find((l) => l.members.some((mem) => mem.elementId === part.id));
-      if (!downstream) throw new Error(`Equipment "${part.mark || part.id}" is not fed from a local disconnect.`);
-      const disc = m.elements[downstream.source.elementId];
-      const discType = disc?.kind === "part" ? m.elements[disc.typeId] : undefined;
-      if (disc?.kind !== "part" || discType?.kind !== "part_type" || !/disconnect/i.test(discType.definition.familyName)) {
-        throw new Error(`Equipment "${part.mark || part.id}" is fed directly, not through a local disconnect switch.`);
-      }
-      const upstream = links.find((l) => l.members.some((mem) => mem.elementId === disc.id)) ?? null;
-      return { part, disc, downstream, upstream };
+    const plan = ctx.read<{ command: unknown; result: { removedDisconnectId: string; restoredLinkId: string | null } }>("electrical.disconnect_plan", {
+      action: "remove", equipment: typeof equipmentRef === "string" ? equipmentRef : equipmentRef.id,
     });
-
-    ctx.edit({
-      type: "delete_elements",
-      ids: [found.downstream.id, found.disc.id, ...(found.upstream ? [found.upstream.id] : [])],
-      policy: "cascade",
-    });
-    let restoredLinkId: string | null = null;
-    if (found.upstream) {
-      restoredLinkId = ctx.id("ckt");
-      ctx.edit({
-        type: "create_service_link",
-        linkId: restoredLinkId,
-        sourceId: found.upstream.source.elementId,
-        ...(found.upstream.source.positions.length > 0 ? { positions: [...found.upstream.source.positions] } : {}),
-        members: [{ elementId: found.part.id }],
-        ...(found.upstream.description ? { description: found.upstream.description } : {}),
-        ...(found.upstream.electrical ? { electrical: found.upstream.electrical } : {}),
-      });
-    }
-    return { removedDisconnectId: found.disc.id, restoredLinkId };
+    ctx.editSteps(plan.command);
+    return plan.result;
   },
 
   /**

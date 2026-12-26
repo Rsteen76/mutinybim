@@ -7,9 +7,9 @@ import type { BimToolHost, ScriptAnalysisRunner, ScriptRunnerAvailability, Scrip
 import { MemoryScriptLibrary } from "./library";
 import { createDefaultThermalAnalysisRunner, resolveThermalWorkerEnv, type EnergyPlusAnalysisHandlerConfig } from "../scripts/analysis-runner";
 import { MemoryScriptPreviewStore } from "../scripts/previews";
-import { renderScriptRequests } from "../scripts/render-images";
 import { localScriptFileExporter } from "./export-files";
 import type { PresentationRenderer } from "../render/job";
+import { renderViewsApart } from "../render/views";
 import type { LocalModelServer } from "./model-server";
 import { localCaller, localModelAccess, READ_ONLY_REFUSAL, type LocalModelAccessOptions } from "./models";
 import type { ResolveBimCaller } from "../caller";
@@ -84,6 +84,13 @@ export function createLocalHost(options: LocalHostOptions): LocalHost {
   const kept = new MemoryScriptPreviewStore();
   const ownedRunner = options.runner ? null : new LocalScriptRunner({ repoRoot: options.repoRoot, limits: RUNNER_CONTRACT });
   const runner = options.runner ?? ownedRunner!;
+  let unwatchServer: (() => void) | undefined;
+  const dispose = () => {
+    unwatchServer?.();
+    unwatchServer = undefined;
+    ownedRunner?.dispose();
+  };
+  if (ownedRunner) unwatchServer = options.server.onClose?.(dispose);
   const scriptsOff = options.scripts === false;
   const allowPrivateNotes = options.includePrivateNotes === true;
   const runnerHost: ScriptRunnerHost = {
@@ -111,7 +118,11 @@ export function createLocalHost(options: LocalHostOptions): LocalHost {
     },
     approvals,
     previews: () => kept,
-    renderImages: (_extra, _args, model, requests, context) => renderScriptRequests(model, requests, context?.linkedSources ? { linked3d: context.linkedSources } : {}),
+    renderImages: (_extra, _args, model, requests, context) => renderViewsApart(model, requests, {
+      ...(context?.linkedSources ? { linked3d: context.linkedSources } : {}),
+      ...(context?.onNote ? { onNote: context.onNote } : {}),
+      ...(context?.signal ? { signal: context.signal } : {}),
+    }),
     exportFiles: localScriptFileExporter(options.exportsDir, undefined, options.renderer),
     runAnalyses:
       options.runAnalyses ??
@@ -122,7 +133,7 @@ export function createLocalHost(options: LocalHostOptions): LocalHost {
     branches: options.branches ?? sessionBranchActions(activeBranches),
     ...(options.readOnly ? { branchWriteRefusal: READ_ONLY_REFUSAL } : {}),
     ...(options.linkedSurfaces ? { linkedSurfaces: options.linkedSurfaces } : {}),
-    dispose: () => ownedRunner?.dispose(),
+    dispose,
     ...(allowPrivateNotes
       ? {
           includePrivateNotes: () => true,

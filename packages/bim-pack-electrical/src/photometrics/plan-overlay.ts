@@ -258,8 +258,9 @@ function drawPhotometricOverlay(ctx: ViewGraphicsContext, rawHints: unknown): vo
       });
     }
     overallPass = res.pass;
-    legendTitle = `EXTERIOR SITE PHOTOMETRICS — ${res.pass ? "PASS" : "CHECK"} (${gridSpacingFt}'×${gridSpacingFt}' GRID)`;
-    legendMetrics = `AVG ${res.overallAvgFc.toFixed(1)} | MIN ${res.overallMinFc.toFixed(1)} FC | MAX:MIN ${res.overallMaxMinRatio}:1 | PL MAX ${res.maxSpillFc.toFixed(2)} FC (<=${res.maxPropertyLineFc.toFixed(1)})`;
+    overallChecked = res.status !== "not_checked";
+    legendTitle = !overallChecked ? "EXTERIOR SITE PHOTOMETRICS - NOT CHECKED" : `EXTERIOR SITE PHOTOMETRICS — ${res.pass ? "PASS" : "CHECK"} (${gridSpacingFt}'×${gridSpacingFt}' GRID)`;
+    legendMetrics = !overallChecked ? "Check zone grids and the property line for missing samples." : `AVG ${res.overallAvgFc.toFixed(1)} | MIN ${res.overallMinFc.toFixed(1)} FC | MAX:MIN ${res.overallMaxMinRatio}:1 | PL MAX ${res.maxSpillFc.toFixed(2)} FC (<=${res.maxPropertyLineFc.toFixed(1)})`;
   } else if (mode === "egress") {
     const res = evaluateEgressPhotometrics(ctx.model, {
       ...(levelFilter ? { level: levelFilter } : {}),
@@ -295,8 +296,9 @@ function drawPhotometricOverlay(ctx: ViewGraphicsContext, rawHints: unknown): vo
     }
     for (const s of res.spaces) zones.push(s);
     overallPass = res.pass;
-    legendTitle = `PHOTOMETRICS (NORMAL) — ${res.pass ? "PASS" : "FAIL"}`;
-    legendMetrics = `AVG ${res.overallAvgFc.toFixed(1)} FC | MIN ${res.overallMinFc.toFixed(1)} FC | LPD ${res.overallLpdWPerSqFt.toFixed(2)} W/SF`;
+    overallChecked = res.status !== "not_checked";
+    legendTitle = !overallChecked ? "NORMAL LIGHTING - NOT CHECKED" : `PHOTOMETRICS (NORMAL) — ${res.pass ? "PASS" : "FAIL"}`;
+    legendMetrics = !overallChecked ? "Preview only. Verify photometric profiles and input watts." : `AVG ${res.overallAvgFc.toFixed(1)} FC | MIN ${res.overallMinFc.toFixed(1)} FC | LPD ${res.overallLpdWPerSqFt.toFixed(2)} W/SF`;
   }
 
   if (zones.length === 0 && overallChecked) return;

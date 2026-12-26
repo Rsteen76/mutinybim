@@ -346,7 +346,10 @@ function asScalar(v: unknown): Scalar | undefined {
 function typeValue(type: PartTypeElement | undefined, name: string): ParamValue | undefined {
   if (!type) return undefined;
   const def = type.definition;
-  return def.typeValues[name] ?? def.typeParams.find((p) => p.name === name)?.default;
+  const value = def.typeValues?.[name];
+  if (value != null) return value;
+  // Older or partially loaded definitions may omit parameter collections.
+  return Array.isArray(def.typeParams) ? def.typeParams.find((p) => p?.name === name)?.default : undefined;
 }
 
 function compileRead(path: string): (el: BimElement, type: PartTypeElement | undefined, system: BimElement | undefined, coreType: BimElement | undefined) => Scalar | undefined {
@@ -372,7 +375,7 @@ function compileRead(path: string): (el: BimElement, type: PartTypeElement | und
   if (path.startsWith("param.")) {
     const name = path.slice("param.".length);
     return (el, type, _system, coreType) => {
-      if (el.kind === "part") return asScalar(el.values[name] ?? typeValue(type, name));
+      if (el.kind === "part") return asScalar(el.values?.[name] ?? typeValue(type, name));
       // Instance over type, as every reader of a building element's values does (`elementTypeValue`).
       const typeRecord: Readonly<Record<string, BimElement>> = coreType ? { [coreType.id]: coreType } : NO_RECORD;
       return asScalar(elementTypeValue(typeRecord, el, name));
@@ -829,6 +832,15 @@ export function carryClassIndexes(from: ModelState["elements"], to: ModelState["
     if (index) holdIndex(to, registry, index.carried(to, ids));
   }
   refs.length = write;
+}
+
+/** Resolve a single subject, including its explicitly assigned class, without indexing the entire model. */
+export function directClassesOf(registry: Registry, elements: ModelState["elements"], el: BimElement): readonly ClassId[] {
+  const r = recognizerFor(registry);
+  return recognizeElement(r, el,
+    el.kind === "part" ? partTypeWithDefinition(elements[el.typeId]) : undefined,
+    r.systemClasses.size > 0 ? systemIn(elements, el) : undefined,
+    r.paramClasses.size > 0 ? coreTypeIn(elements, el) : undefined);
 }
 
 /** True when the element (and its part type, for parts) passes the class's own recognition rule. */

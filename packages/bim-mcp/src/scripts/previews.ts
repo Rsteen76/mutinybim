@@ -1,6 +1,6 @@
 import { KEPT_SCRIPT_HOURS } from "@permitzip/bim-script";
 import { createHash } from "node:crypto";
-import { assistantSelectionContextSchema, canonicalJson, type AssistantSelectionContext } from "@permitzip/bim-kernel";
+import { assistantSelectionContextSchema, canonicalJson, isReadonlyArray, type AssistantSelectionContext } from "@permitzip/bim-kernel";
 import { scriptReadsSchema, type ScriptReads } from "@permitzip/bim-library";
 
 /**
@@ -137,13 +137,33 @@ export async function readKeptScript(store: ScriptPreviewStore, ownerId: string,
   return found;
 }
 
+// Hosted calls can have separate store wrappers over one account database.
+// Serialize only this process's read/modify/write for a person-bound script id,
+// never the script run, an approval, or work on another script.
+const pendingWrites = new Map<string, Promise<void>>();
+
+async function updateScript(store: ScriptPreviewStore, ownerId: string, id: string, now: number, update: (current: KeptScript | null) => KeptScript): Promise<KeptScript> {
+  const previous = pendingWrites.get(id);
+  const { promise: pending, resolve: done } = Promise.withResolvers<void>();
+  pendingWrites.set(id, pending);
+  try {
+    await previous;
+    const record = update(await readKeptScript(store, ownerId, id, now));
+    await store.put(record);
+    return record;
+  } finally {
+    if (pendingWrites.get(id) === pending) pendingWrites.delete(id);
+    done();
+  }
+}
+
 /** Keeps a script (again: its time starts over and its previews stay) and returns the record. */
 export async function keepScript(store: ScriptPreviewStore, ownerId: string, source: string, reads: ScriptReads, now: number): Promise<KeptScript> {
   const id = keptScriptId(ownerId, source, reads);
-  const before = await readKeptScript(store, ownerId, id, now);
-  const record: KeptScript = { id, ownerId, source, reads, createdAt: before?.createdAt ?? now, expiresAt: now + KEPT_SCRIPT_KEEP_MS, previews: before?.previews ?? [] };
-  await store.put(record);
-  return record;
+  return updateScript(store, ownerId, id, now, before => ({
+    id, ownerId, source, reads, createdAt: before?.createdAt ?? now,
+    expiresAt: Math.max(before?.expiresAt ?? 0, now + KEPT_SCRIPT_KEEP_MS), previews: before?.previews ?? [],
+  }));
 }
 
 const sameRun = (a: KeptPreview, b: Pick<KeptPreview, "projectId" | "modelId" | "outputHash" | "actionReceipt">) =>
@@ -160,9 +180,13 @@ export function previewLinesOf(script: KeptScript, projectId: string, outputHash
 
 /** Notes a successful preview on its script (the newest first, the same run once). */
 export async function notePreview(store: ScriptPreviewStore, script: KeptScript, preview: KeptPreview): Promise<KeptScript> {
-  const record: KeptScript = { ...script, expiresAt: preview.at + KEPT_SCRIPT_KEEP_MS, previews: [preview, ...script.previews.filter((p) => !sameRun(p, preview))].slice(0, KEPT_PREVIEWS_MAX) };
-  await store.put(record);
-  return record;
+  return updateScript(store, script.ownerId, script.id, preview.at, current => {
+    // Another run can finish after this one started. Never write back the
+    // starting snapshot or revive a preview evicted during the run.
+    if (!current) throw new Error(SCRIPT_EXPIRED_WORDS);
+    const previews = [preview, ...current.previews.filter(p => !sameRun(p, preview))].slice(0, KEPT_PREVIEWS_MAX);
+    return { ...current, expiresAt: Math.max(current.expiresAt, preview.at + KEPT_SCRIPT_KEEP_MS), previews };
+  });
 }
 
 /** The preview of this script on this project and model that made this output, or null. */
@@ -221,31 +245,29 @@ export function applyReplacements(source: string, replace: readonly ScriptReplac
   if (typeof source !== "string") {
     return { ok: false, message: `script.source must be a string (got ${describeType(source)}). Nothing was changed.` };
   }
-  if (!Array.isArray(replace) || replace.length === 0) {
+  if (!isReadonlyArray(replace) || replace.length === 0) {
     return { ok: false, message: `script.replace must be a non-empty array of { old, new } string replacements (got ${describeType(replace)}). Nothing was changed.` };
   }
   for (let index = 0; index < replace.length; index++) {
     const entry: unknown = replace[index];
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    if (!isRecord(entry)) {
       return { ok: false, message: `script.replace[${index}] must be an object with string "old" and "new" fields (got ${describeType(entry)}). Nothing was changed.` };
     }
-    const rec = entry as { readonly old?: unknown; readonly new?: unknown; readonly all?: unknown };
-    if (typeof rec.old !== "string") {
-      return { ok: false, message: `script.replace[${index}].old must be a non-empty string (got ${describeType(rec.old)}). Nothing was changed.` };
+    if (typeof entry.old !== "string") {
+      return { ok: false, message: `script.replace[${index}].old must be a non-empty string (got ${describeType(entry.old)}). Nothing was changed.` };
     }
-    if (rec.old.length === 0) {
+    if (entry.old.length === 0) {
       return { ok: false, message: `script.replace[${index}].old must be a non-empty string. Nothing was changed.` };
     }
-    if (typeof rec.new !== "string") {
-      return { ok: false, message: `script.replace[${index}].new must be a string (got ${describeType(rec.new)}). Nothing was changed.` };
+    if (typeof entry.new !== "string") {
+      return { ok: false, message: `script.replace[${index}].new must be a string (got ${describeType(entry.new)}). Nothing was changed.` };
     }
-    if (rec.all !== undefined && typeof rec.all !== "boolean") {
-      return { ok: false, message: `script.replace[${index}].all must be a boolean when provided (got ${describeType(rec.all)}). Nothing was changed.` };
+    if (entry.all !== undefined && typeof entry.all !== "boolean") {
+      return { ok: false, message: `script.replace[${index}].all must be a boolean when provided (got ${describeType(entry.all)}). Nothing was changed.` };
     }
   }
   let text = source;
-  for (let index = 0; index < replace.length; index++) {
-    const r = replace[index]!;
+  for (const [index, r] of replace.entries()) {
     const which = `Replacement ${index + 1} ("${shown(r.old)}")`;
     if (r.old === r.new) return { ok: false, message: `${which} changes nothing: old and new are the same text.`, failedOld: r.old, sourceAfterPrior: text };
     const count = text.split(r.old).length - 1;

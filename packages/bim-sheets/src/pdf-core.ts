@@ -25,9 +25,12 @@ import {
   setLineWidth,
   setStrokingColor,
   stroke,
+  type PDFPage,
   type PDFFont,
 } from "pdf-lib";
 import {
+  baselineDropMm,
+  PDF_URI_LIMIT,
   MARKUP_LABEL_COLOR,
   MARKUP_LABEL_FRAME_MM,
   STANDARD_SHEET_CAP_RATIO,
@@ -149,6 +152,40 @@ export function modelPrintOptions(model: Pick<ModelState, "elements" | "connecti
   return organizationOf(model).printBlackOnly ? { monochrome: true } : {};
 }
 
+/** Keep only the drawing. pdf-lib follows page links when copying an annotation,
+ * including the destination page's contents even though it has no page number
+ * in the new document. Only call on a freshly parsed, private source. */
+function drawingPage(src: PDFDocument, page: number): PDFPage {
+  if (!Number.isInteger(page) || page < 1 || page > src.getPageCount()) throw new Error("Choose an existing PDF page.");
+  const selected = src.getPage(page - 1);
+  const keep = new Set(["Type", "Parent", "MediaBox", "CropBox", "Rotate", "UserUnit", "Contents", "Resources", "Group"]);
+  for (const key of selected.node.keys()) if (!keep.has(key.decodeText())) selected.node.delete(key);
+  if (!selected.node.Contents()) throw new Error("This PDF page has no drawing. Flatten annotations or choose another page.");
+  // Match pdf.js: only the intersection of the crop and media boxes is visible.
+  const crop = selected.getCropBox();
+  const paper = selected.getMediaBox();
+  const x = Math.max(crop.x, paper.x);
+  const y = Math.max(crop.y, paper.y);
+  const width = Math.min(crop.x + crop.width, paper.x + paper.width) - x;
+  const height = Math.min(crop.y + crop.height, paper.y + paper.height) - y;
+  if (width <= 0 || height <= 0) throw new Error("Check the visible area of the PDF page.");
+  selected.setCropBox(x, y, width, height);
+  return selected;
+}
+
+/** Keep just the selected page, including its vector resources. */
+export async function copySheetPdfPage(bytes: Uint8Array, page: number): Promise<string> {
+  const src = await PDFDocument.load(bytes);
+  drawingPage(src, page);
+  const target = await PDFDocument.create();
+  const [selected] = await target.copyPages(src, [page - 1]);
+  if (!selected) throw new Error("Choose an existing PDF page.");
+  target.addPage(selected);
+  const uri = await target.saveAsBase64({ dataUri: true });
+  if (uri.length > PDF_URI_LIMIT) throw new Error("This page exceeds the model limit (750 KB). Optimize the PDF and try again.");
+  return uri;
+}
+
 export async function renderSheetPdfWith(scene: SheetScene, meta: PdfMetadata, details: DetailSource | null, noteFonts: NoteFontSource | null = null, images: SheetImageSource | null = null, print: PdfPrintOptions = {}): Promise<RenderedPdf> {
   const doc = await PDFDocument.create();
   doc.setTitle(meta.title);
@@ -241,6 +278,35 @@ export async function renderSheetPdfWith(scene: SheetScene, meta: PdfMetadata, d
 
   // Pictures sit under the linework, stretched to their frames as placed.
   for (const im of scene.images ?? []) {
+    if (im.pdf) {
+      const { pdf } = im;
+      try {
+        const src = await PDFDocument.load(pdf.uri);
+        const original = drawingPage(src, pdf.page);
+        const box = original.getCropBox();
+        const angle = ((original.getRotation().angle % 360) + 360) % 360;
+        const sideways = angle === 90 || angle === 270;
+        const ratio = sideways ? box.height / box.width : box.width / box.height;
+        if (Math.abs(ratio / pdf.aspect - 1) > 0.001) throw new Error("Check the page aspect ratio.");
+        // Rotate the four screen margins back into unrotated PDF coordinates.
+        let { left, top, right, bottom } = pdf.crop;
+        for (let i = 0; i < angle; i += 90) [left, top, right, bottom] = [top, right, bottom, left];
+        const embedded = await doc.embedPage(original, {
+          left: box.x + left * box.width, right: box.x + (1 - right) * box.width,
+          bottom: box.y + bottom * box.height, top: box.y + (1 - top) * box.height,
+        });
+        await embedded.embed();
+        page.drawPage(embedded, {
+          x: x(im.at.x + (angle === 180 || angle === 270 ? im.size.x : 0)),
+          y: y(im.at.y + (angle === 90 || angle === 180 ? 0 : im.size.y)),
+          rotate: degrees(-angle),
+          width: x(sideways ? im.size.y : im.size.x), height: x(sideways ? im.size.x : im.size.y),
+        });
+      } catch (err) {
+        throw new Error(`Cannot print ${pdf.name}, page ${pdf.originalPage ?? pdf.page}. ${err instanceof Error ? err.message : String(err)}`);
+      }
+      continue;
+    }
     if (im.uri !== undefined) {
       await drawUriPicture(doc, page, im, { x, y, height, regular, monochrome: print.monochrome === true, fetchImage: print.fetchImage });
       continue;
@@ -257,6 +323,7 @@ export async function renderSheetPdfWith(scene: SheetScene, meta: PdfMetadata, d
   }
 
   const drawStroke = (p: Extract<SheetScene["primitives"][number], { kind: "stroke" }>) => {
+    if (!Number.isFinite(p.widthMm) || p.widthMm <= 0) return;
     const strokeColor = p.preserveColor ? hexColor(p.color ?? "#dc2626") : toneColor(undefined, p.color);
     const opacity = p.opacity ?? 1;
     if (p.points.length === 1) {
@@ -339,6 +406,8 @@ export async function renderSheetPdfWith(scene: SheetScene, meta: PdfMetadata, d
       overlayStrokes.push(p);
       continue;
     }
+    if ((p.kind === "line" || p.kind === "rect" || p.kind === "circle") && !(Number.isFinite(lineWidthMm(p)) && lineWidthMm(p) > 0)) continue;
+    if (p.kind === "stroke" && !(Number.isFinite(p.widthMm) && p.widthMm > 0)) continue;
     setPdfClip(p.clipId);
     if (p.kind === "line") {
       if (!Number.isFinite(p.a.x) || !Number.isFinite(p.a.y) || !Number.isFinite(p.b.x) || !Number.isFinite(p.b.y)) continue;
@@ -406,7 +475,7 @@ export async function renderSheetPdfWith(scene: SheetScene, meta: PdfMetadata, d
         y: y(p.at.y + p.size.y),
         width: p.size.x * MM_TO_PT,
         height: p.size.y * MM_TO_PT,
-        borderColor: toneColor(undefined, p.color),
+        borderColor: toneColor(p.tone, p.color),
         borderWidth: lineWidthMm(p) * MM_TO_PT,
         borderLineCap: LineCapStyle.Round,
       });
@@ -435,8 +504,7 @@ export async function renderSheetPdfWith(scene: SheetScene, meta: PdfMetadata, d
       const safeHref = p.href ? resolveScheduleHref(p.href, print.resolveDocumentUrl) : null;
       const capPt = p.size * MM_TO_PT;
       const descPt = capPt * 0.24;
-      // Match SVG vAlign="middle": shift baseline down by 0.35 * cap height so centered inline codes align identically in PDF and SVG.
-      const vShiftMm = p.vAlign === "middle" ? p.size * 0.35 : 0;
+      const vShiftMm = baselineDropMm(p);
       const ox = x(p.at.x);
       const oy = y(p.at.y);
       const baselineOy = y(p.at.y + vShiftMm);

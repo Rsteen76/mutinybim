@@ -1,7 +1,8 @@
 import { categoryOverridesWritable } from "../categories/feature";
 import { BUILDING_VIEW_DISCIPLINE } from "../categories/registry";
 import { documentIndex, type ViewCommand } from "../commands/views";
-import { DEFAULT_ANNOTATION_CROP_OFFSET_MM, viewportTitleShows, type CalloutSpec, type DrawingItem, type ViewProps, type ViewportTitle } from "../documents";
+import { disciplineListCovers } from "../disciplines/registry";
+import { DEFAULT_ANNOTATION_CROP_OFFSET_MM, resolveViewElement, viewportTitleShows, type CalloutSpec, type DrawingItem, type ViewProps, type ViewportTitle } from "../documents";
 import { cleanPolygon, isAxisAlignedRectPolygon, polygonBounds } from "../drawing/polygon-clip";
 import { NORTH_ARROW_RADIUS_MM } from "../drawing/north";
 import type { Primitive } from "../drawing/sheet";
@@ -607,9 +608,11 @@ function sameViewFloor(model: Pick<ModelState, "elements">, planView: ViewElemen
 /**
  * Sections and elevations whose reference marks show on a plan view: live
  * vertical views matching the plan's level (or without a level filter) whose
- * cut/view plane overlaps the plan's crop region.
+ * cut/view plane overlaps the plan's crop region, and whose disciplines the
+ * two views' lists take in. Printing, picking and the live plan all ask here.
  */
-export function planReferenceViews(model: Pick<ModelState, "elements" | "connections">, planView: ViewElement): ViewElement[] {
+export function planReferenceViews(model: Pick<ModelState, "elements" | "connections">, rawPlanView: ViewElement): ViewElement[] {
+  const planView = resolveViewElement(model.elements, rawPlanView);
   if (planView.viewType !== "floor_plan" && planView.viewType !== "ceiling_plan") return [];
   const cropOn = planView.props?.cropView !== false;
   const bounds: ModelClipBounds = { min: planView.cropMin, max: planView.cropMax };
@@ -624,9 +627,11 @@ export function planReferenceViews(model: Pick<ModelState, "elements" | "connect
     if (!sameViewFloor(model, planView, v)) continue;
     // Discipline reference filtering: a vertical view can scope which plan disciplines show its callout,
     // and a plan can scope which vertical view disciplines it displays.
-    if (cut.showInDisciplines && cut.showInDisciplines.length > 0 && !cut.showInDisciplines.includes(planDisc)) continue;
-    const viewDisc = v.props?.discipline ?? defaultDisc;
-    if (allowedByPlan && !allowedByPlan.includes(viewDisc)) continue;
+    if (cut.showInDisciplines && cut.showInDisciplines.length > 0 && !disciplineListCovers(cut.showInDisciplines, planDisc)) continue;
+    if (allowedByPlan) {
+      const viewDisc = resolveViewElement(model.elements, v).props?.discipline ?? defaultDisc;
+      if (!disciplineListCovers(allowedByPlan, viewDisc)) continue;
+    }
     if (cropOn) {
       if (v.viewType === "elevation") {
         const mid = { x: (cut.start.x + cut.end.x) / 2, y: (cut.start.y + cut.end.y) / 2 };
@@ -770,6 +775,11 @@ export function viewTitleBubbleCenter(
 export const GRID_BUBBLE_RADIUS_MM = 4.2;
 
 export interface GridBubbleGeometry {
+  /** Visible dashed shaft and its hit target. pA and pB retain the full datum for dimensions. */
+  readonly shaft: { readonly a: Vec2; readonly b: Vec2 };
+  readonly hasJog: boolean;
+  /** Both ends deliberately placed, including explicit zero. */
+  readonly pairedOffsetMm?: number;
   readonly pA: Vec2;
   readonly pB: Vec2;
   readonly bubbleA: Vec2;
@@ -785,6 +795,7 @@ export function gridBubbleEndpoints(
   boundsMin: Vec2,
   boundsMax: Vec2,
   toPaper: (p: Vec2) => Vec2,
+  offsetMm?: number,
 ): GridBubbleGeometry | null {
   const gdx = end.x - start.x;
   const gdy = end.y - start.y;
@@ -809,12 +820,25 @@ export function gridBubbleEndpoints(
   const pax = pdx / plen;
   const pay = pdy / plen;
   const r = GRID_BUBBLE_RADIUS_MM;
+  const hasBubbleB = plen > 65;
+  const paired = typeof offsetMm === "number" && Number.isFinite(offsetMm);
+  const shift = paired ? offsetMm : 0;
+  // The jog stays in the last 5 paper mm of the 7 mm extension.
+  const inset = Math.min(5, plen / 3);
+  const dx = -pay * shift;
+  const dy = pax * shift;
   return {
     pA,
     pB,
-    bubbleA: { x: pA.x - pax * r, y: pA.y - pay * r },
-    bubbleB: { x: pB.x + pax * r, y: pB.y + pay * r },
-    hasBubbleB: plen > 65,
+    ...(paired ? { pairedOffsetMm: shift } : {}),
+    hasJog: shift !== 0,
+    shaft: shift ? {
+      a: { x: pA.x + pax * inset, y: pA.y + pay * inset },
+      b: hasBubbleB ? { x: pB.x - pax * inset, y: pB.y - pay * inset } : pB,
+    } : { a: pA, b: pB },
+    bubbleA: { x: pA.x - pax * r + dx, y: pA.y - pay * r + dy },
+    bubbleB: { x: pB.x + pax * r + (hasBubbleB ? dx : 0), y: pB.y + pay * r + (hasBubbleB ? dy : 0) },
+    hasBubbleB,
     radius: r,
   };
 }

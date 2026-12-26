@@ -1,8 +1,9 @@
 import type { Measure, Quantity, UnitFor } from "@permitzip/bim-units";
 import type { BimElement, ElementId, IfcKeptSet, ParamValue, RunSize, Vec2 } from "../types";
 import type { PartExportClass } from "../parts";
-import type { VerticalJustification } from "../placement/geometric";
+import type { LateralJustification, VerticalJustification } from "../placement/geometric";
 import type { PipeDesign } from "../routing/pipe/design";
+import type { ImportMaterial } from "./material-look";
 
 /**
  * A linked model's products as the importer reads them, before anything
@@ -32,8 +33,12 @@ export interface ImportExtrusion {
   readonly origin?: ImportPoint;
   /** Set when the profile is a rectangle: its two side lengths (first along the profile's own x). */
   readonly rectangle?: { readonly x: number; readonly y: number };
+  /** Both boundaries of this swept section were read without approximating any curves. */
+  readonly polygonalVoid?: true;
   /** Holes cut through the profile, each an outline in world space on the profile's plane. Set only when every hole was read. */
   readonly holes?: readonly (readonly ImportPoint[])[];
+  /** Set when the profile has a hole that couldn't be read (a curve, or a line that isn't closed), so `base` alone overstates it. */
+  readonly holesUnread?: true;
   /**
    * Set when `base` is only the profile's outer bound, not its true outline: a hollow section's outside edge, a
    * rounded rectangle with its corners squared, or a rolled shape (I, L, T, U, C, Z) as the box around it. Only suitable
@@ -48,6 +53,11 @@ export interface ImportExtrusion {
    * was read.
    */
   readonly footCuts?: readonly ImportTopCut[];
+  /**
+   * Set when the file gives the extrusion a negative depth. IFC doesn't allow one (`Depth` is a positive length), so
+   * `along` runs against the file's extrusion direction: the body as drawn, for a rule that wants to say so.
+   */
+  readonly negativeDepth?: true;
 }
 
 /**
@@ -117,7 +127,26 @@ export interface ImportGeometry {
    * piece to a solid it stores; one that doesn't match leaves the whole product linked.
    */
   readonly pieces?: readonly ImportPiece[];
+  /**
+   * The product's body as triangles, when it is one free-form mesh (a triangulated or polygonal face set, a faceted
+   * brep or a closed surface model, alone or through one mapped item): set only when `unread` says it is a mesh.
+   * In the frame of the product's own placement (`ImportProduct.placement`), millimetres, as the file's numbers give
+   * them, so the same mesh placed twice is the same triangles. The kernel keeps it as a mesh file when no exact simple
+   * solid fits (`mesh-file.ts`), after checking it is one closed solid.
+   */
+  readonly mesh?: ImportMesh;
 }
+
+/** A product's body as triangles (`ImportGeometry.mesh`). */
+export type ImportMesh =
+  | {
+    /** Nine numbers per triangle (three corners, x y z), mm, wound as the file winds its faces. */
+    readonly triangles: readonly number[];
+  }
+  | {
+    /** Why its faces couldn't be read as triangles ("a face that couldn't be read"): the product stays linked with it. */
+    readonly unread: string;
+  };
 
 /** One solid of several in a product's shape (`ImportGeometry.pieces`). */
 export interface ImportPiece {
@@ -135,6 +164,17 @@ export interface ImportFeature {
   readonly points: readonly ImportPoint[];
   /** Its body's volume when that is one closed solid the reader measured, mm³. */
   readonly volume?: number;
+  /** The file's stable id for the opening, recess or projection element (an IFC GlobalId), when it has one. */
+  readonly sourceId?: string;
+  /** Its Tag and ObjectType, as the file writes them. Absent: none. */
+  readonly tag?: string;
+  readonly objectType?: string;
+  /**
+   * Its body as the reader traced it, in world coordinates, when it could read every solid of it (`unread` null):
+   * a rule that brings in a hole of its own (a native opening in a wall, a hole in a slab) checks it is exactly that.
+   * Absent: it couldn't.
+   */
+  readonly extrusions?: readonly ImportExtrusion[];
 }
 
 /**
@@ -178,6 +218,12 @@ export interface ImportPort {
    * unit (the reader converts). A rule keeps the ones the connector schema takes. Absent or null: the file gives none.
    */
   readonly rated?: Readonly<Record<string, number>> | null;
+  /**
+   * True when `rated.flow` at a pipe port is a volume rate the file gives (gallons per minute), not a load in the unit
+   * its system counts. A system whose flow counts in a non-volumetric unit can't take it as its flow, so a rule leaves
+   * it off rather than misread a volume rate in another unit (#1315).
+   */
+  readonly flowIsRate?: boolean;
   /** Public connector inputs mapped by the reader, keyed exactly as in the connector schema. */
   readonly values?: Readonly<Record<string, ParamValue>>;
 }
@@ -300,6 +346,8 @@ export interface ImportProduct {
    * exporter wrote says it for a beam). Absent: the file doesn't say.
    */
   readonly lineFace?: VerticalJustification;
+  /** Authored rotation about the line of a rectangle. Null means an invalid declaration. Verify against the body. */
+  readonly lineRoll?: { readonly degrees: number; readonly lateral: LateralJustification } | null;
   /** The sender used a nominal profile. Verify the actual corners before restoring a catalogue member. */
   readonly catalogueProfile?: boolean;
   /** A verified reference line, with no solid and at most one stated section dimension. Null if claimed but unverified. */
@@ -321,6 +369,13 @@ export interface ImportProduct {
   readonly keptSets?: readonly IfcKeptSet[];
   /** Effective IFC enum attributes, separate from property sets. The reader resolves precedence between an occurrence and its type. */
   readonly enumAttributes?: Readonly<Record<string, { readonly value: string; readonly userDefined?: string }>>;
+  /**
+   * For a product the file has opening toward its own +y axis (an IFC door), `enumAttributes` as seen from its other
+   * side: left and right change places. Absent: the way the product faces says nothing about it.
+   */
+  readonly turnedEnumAttributes?: ImportProduct["enumAttributes"];
+  /** The file says it stands facing the way it opens (this exporter does, for a door). Absent: it doesn't say, as in files from before. */
+  readonly opensTowardY?: boolean;
   /** Measured occurrence attributes, by schema name and in canonical SI. Separate from property sets. */
   readonly measuredAttributes?: Readonly<Record<string, Measure>>;
   /** Other complete readings of the same source attributes, also in canonical SI. Compare each as a unit. */
@@ -369,14 +424,15 @@ export interface ImportProduct {
    * its type's. Absent: the file gives it none (or another kind of material).
    */
   readonly materialLayers?: ImportMaterialLayers;
+  /**
+   * The one plain material the file makes all of it of (an `IfcMaterial`, or a profile set of one), its own or its
+   * type's. Absent: it has layers, a list of materials, or none.
+   */
+  readonly oneMaterial?: ImportMaterial;
 }
 
 /** One layer of a build-up as the file gives it. */
-export interface ImportMaterialLayer {
-  /** Its material's name, trimmed. Null when the file names none, or gives the layer no material. */
-  readonly material: string | null;
-  /** Tells the file's materials apart where their names don't (an unnamed one): the same key, the same material. */
-  readonly materialKey: string;
+export interface ImportMaterialLayer extends ImportMaterial {
   readonly thicknessMm: number;
   /** The file says the layer is ventilated (an air gap). */
   readonly ventilated?: true;
@@ -421,6 +477,11 @@ export interface ImportStorey {
   readonly name: string;
   /** Floor elevation in the host frame, mm. */
   readonly elevationMm: number;
+  /**
+   * The height the file states for the floor (`Elevation`), mm, and how far above it (below: negative) the file's own
+   * placement puts the floor, before the linked model is moved. Absent: the file states none that can be read.
+   */
+  readonly stated?: { readonly elevationMm: number; readonly offsetMm: number };
 }
 
 /**
@@ -606,6 +667,11 @@ export interface IfcImportPlan {
   readonly objectEvidence?: ImportObjectEvidence;
   /** Source measurements to compare against the landed candidate, only for receipt rows that support them. */
   readonly fieldProbes?: ReadonlyMap<ElementId, readonly ImportFieldProbe[]>;
+  /**
+   * The mesh files the records name, by digest (`sha384:<hex>`): the caller stores every one before the records
+   * land, so no part names a file that isn't kept. Only with `PlanImportOptions.meshFiles`.
+   */
+  readonly meshFiles?: ReadonlyMap<string, Uint8Array>;
 }
 
 /** What a rule writes for one product. */
@@ -615,6 +681,11 @@ export type ImportRuleResult =
       readonly records: readonly BimElement[];
       /** Its parts (`ImportProduct.parts`) these records are made of: they come in with it, not on their own. */
       readonly madeOf?: readonly string[];
+      /**
+       * Records hosted in its own record (the last of `records`) that the file draws as elements of their own with no
+       * class here (a wall's openings nothing fills): planned right after it, each with its own provenance. Absent: none.
+       */
+      readonly hosted?: readonly BimElement[];
     }
   | { readonly ok: false; readonly reason: string };
 

@@ -1,7 +1,8 @@
 import type { StoryRead } from "../story-reads";
 import type { UnitSystem } from "../display-units";
-import type { ViewCategory } from "../documents";
+import type { DetailLevel, ViewCategory } from "../documents";
 import type { ViewGraphicsHints } from "../layout/view-graphics-point";
+import type { PhaseStanding } from "../organization/standing";
 import type { SolidRole } from "../drawing/solids";
 import type { Tilt } from "../geometry";
 import type { RunPoint, RunSize } from "../routing/types";
@@ -57,8 +58,8 @@ export type PlanTextAnchor = "start" | "middle" | "end";
  * tags or the record carries a tag of its own.
  */
 export type PlanGraphic =
-  | { readonly form: "line"; readonly a: Vec2; readonly b: Vec2; readonly pen: PlanPen; readonly dash?: string; readonly tone?: PlanTone }
-  | { readonly form: "polyline"; readonly points: readonly Vec2[]; readonly closed: boolean; readonly pen: PlanPen | "none"; readonly dash?: string; readonly fill?: string; readonly tone?: PlanTone }
+  | { readonly form: "line"; readonly a: Vec2; readonly b: Vec2; readonly pen: PlanPen; readonly dash?: string; readonly tone?: PlanTone; readonly colour?: string }
+  | { readonly form: "polyline"; readonly points: readonly Vec2[]; readonly closed: boolean; readonly pen: PlanPen | "none"; readonly dash?: string; readonly fill?: string; readonly tone?: PlanTone; readonly colour?: string }
   /** An axis-aligned box about `center`, `size` across (a unit's outline). */
   | { readonly form: "rect"; readonly center: Vec2; readonly size: Vec2; readonly pen: PlanPen }
   | { readonly form: "arc"; readonly center: Vec2; readonly radiusMm: number; readonly startDeg: number; readonly sweepDeg: number; readonly pen: PlanPen; readonly dash?: string }
@@ -106,6 +107,8 @@ export interface PlanGraphicsContext {
   readonly drawing: "view" | "sheet";
   /** A ceiling plan: looking up at the ceiling, so what runs below it is seen beyond. */
   readonly lookingUp: boolean;
+  /** Height of the view cut above the element's own level, mm. Absent for a host’s standard symbolic plan cut. */
+  readonly cutHeightMmOf?: (el: BimElement) => number;
   /** The view's discipline id when set. */
   readonly discipline?: string;
   /**
@@ -115,6 +118,11 @@ export interface PlanGraphicsContext {
    * inside. Absent when no view is being drawn (the one-sheet printout).
    */
   readonly viewHints?: ViewGraphicsHints;
+  /**
+   * What stands in the view's phase. Pass it to `hostVoidsOf`, `planGapsOf`, `lineJoinsOf` and `hostSolidBlocks`, so
+   * work built later or already demolished never cuts or joins what is drawn. Absent when no view is being drawn: everything stands.
+   */
+  readonly standing?: PhaseStanding;
   /** The connector end joined to `ref`, or null when nothing is connected there. */
   connectedTo(ref: ConnectorRef): ConnectorRef | null;
 }
@@ -166,8 +174,8 @@ export type KindSolidShape =
   | { readonly form: "run"; readonly a: RunPoint; readonly b: RunPoint; readonly size: RunSize; readonly sizeMm: number; readonly category: ViewCategory; readonly role: KindSolidRole }
   /** An upright prism over a convex plan outline, from `z0` to `z1`. */
   | { readonly form: "prism"; readonly outline: readonly Vec2[]; readonly z0: number; readonly z1: number; readonly category: ViewCategory; readonly role: KindSolidRole }
-  /** Several upright prisms as one body (a wall left in blocks round its openings, a stepped footing). A tilted bottom or top is a sloped plane through `z0` / `z1` (a pitched roof). */
-  | { readonly form: "prisms"; readonly blocks: readonly { readonly outline: readonly Vec2[]; readonly z0: number; readonly z1: number; readonly tilt0?: Tilt; readonly tilt1?: Tilt }[]; readonly category: ViewCategory; readonly role: KindSolidRole }
+  /** Several upright prisms as one body (a wall left in blocks round its openings, a stepped footing). A tilted bottom or top is a sloped plane through `z0` / `z1` (a pitched roof). `divided`: some of the blocks are one plate split round its openings, so views draw no line where they meet. */
+  | { readonly form: "prisms"; readonly divided?: boolean; readonly blocks: readonly { readonly outline: readonly Vec2[]; readonly z0: number; readonly z1: number; readonly tilt0?: Tilt; readonly tilt1?: Tilt; readonly finishRole?: "body" | "accessory" }[]; readonly category: ViewCategory; readonly role: KindSolidRole }
   /**
    * An indexed triangle mesh in world millimetres (`positionsMm`: flat `[x0, y0, z0, ...]`, `indices`: triangle triples, optional `uvs` `[u0, v0, ...]` and `materialId`).
    * `convex` (1.14.0, optional): the same body as convex pieces that fill it once, for clash and clearance checks. A mesh without them
@@ -199,12 +207,30 @@ export interface SurfaceSlope {
   readonly magnitude: number;
 }
 
+/**
+ * A stretch of a straight plan line over which a surface's height runs straight
+ * from one end to the other. Distances are from the start of the line, in mm.
+ */
+export interface SurfaceProfilePiece {
+  readonly fromMm: number;
+  readonly toMm: number;
+  readonly fromElevationMm: number;
+  readonly toElevationMm: number;
+  /** Faces of the same surface disagree here. Heights follow point-query order for display only. */
+  readonly conflicting?: true;
+}
+
 /** Elevation and slope evaluator returned by a kind row's `surfaceQuery` face for one record. */
 export interface SurfaceEvaluator {
   /** Model elevation at plan point `(x, y)` in mm, or null when outside the surface. */
   elevationAt(x: number, y: number): number | null;
   /** Optional local surface slope at `(x, y)`, or null when outside or unavailable. */
   slopeAt?(x: number, y: number): SurfaceSlope | null;
+  /**
+   * Optional: the whole surface along the straight plan line from `a` to `b`, in any order. Where two pieces
+   * overlap the first is used, as `elevationAt` would, and a stretch no piece covers has no surface.
+   */
+  profileAlong?(a: Vec2, b: Vec2): readonly SurfaceProfilePiece[];
   /** Plan bounding box in model mm, for fast spatial rejection. */
   boundsMm(): SurfaceBoundsMm;
 }
@@ -237,6 +263,10 @@ export interface KindSolidContext {
    * Absent: the body is for a view.
    */
   readonly whole?: boolean;
+  /** What stands in the view's phase, as in `PlanGraphicsContext.standing`. */
+  readonly standing?: PhaseStanding;
+  /** Contract 1.20.0. A printed view's detail level for this record. Absent: the full body. */
+  readonly detail?: DetailLevel;
 }
 
 /** A record's body, or null when this one has none (a zero-length run). */
@@ -305,10 +335,19 @@ export interface KindCreateFace {
   relocate?(saved: BimElement, placement: KindCreateInput["placement"], elements: Elements, trackRead?: TrackKindRead): BimElement | { readonly refused: string };
 }
 
+/** A record-level statement for read-only move checks, not drawing or export.
+ * Absent/null is no evidence. A reference is an analysis input, not a body;
+ * an unresolved result supplies a specific refusal without inventing a bound.
+ * A provider must return null or unresolved for future or malformed records. */
+export type KindMoveObstacleFace = (el: BimElement, elements: Elements) =>
+  | { readonly mode: "reference"; readonly reason: string }
+  | { readonly mode: "unresolved"; readonly reason: string }
+  | null;
+
 /** Problems with the faces on one row (pack conformance), in words. */
-export function kindRowFaceProblems(kind: string, row: { readonly symbol?: unknown; readonly tagText?: unknown; readonly pickShape?: unknown; readonly planGraphics?: unknown; readonly sectionGraphics?: unknown; readonly solid?: unknown; readonly surfaceQuery?: unknown; readonly ifcPredefinedType?: unknown; readonly create?: unknown }): string[] {
+export function kindRowFaceProblems(kind: string, row: { readonly symbol?: unknown; readonly tagText?: unknown; readonly pickShape?: unknown; readonly planGraphics?: unknown; readonly sectionGraphics?: unknown; readonly solid?: unknown; readonly displaySupplement?: unknown; readonly moveObstacle?: unknown; readonly surfaceQuery?: unknown; readonly ifcPredefinedType?: unknown; readonly create?: unknown }): string[] {
   const out: string[] = [];
-  for (const face of ["symbol", "tagText", "pickShape", "planGraphics", "sectionGraphics", "solid", "surfaceQuery", "ifcPredefinedType"] as const) {
+  for (const face of ["symbol", "tagText", "pickShape", "planGraphics", "sectionGraphics", "solid", "displaySupplement", "moveObstacle", "surfaceQuery", "ifcPredefinedType"] as const) {
     if (row[face] !== undefined && typeof row[face] !== "function") out.push(`element kind ${kind}: ${face} must be a function`);
   }
   if (row.create !== undefined) out.push(...createFaceProblems(kind, row.create));

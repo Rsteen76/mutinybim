@@ -1,5 +1,7 @@
+import { unitSystemOf, type UnitSystem } from "./display-units";
 import { detailItemBounds } from "./annotation/detailing";
 import { noteCornersInModel } from "./annotation/text-note";
+import { CHART_SIZE_MM } from "./charts/definition";
 import { DEFAULT_DETAIL_SCALE, type DrawingItem, type ViewProps } from "./documents";
 import { profileLayoutMetrics } from "./drawing/profile-view";
 import { boxOverRect, cameraWindow, viewCropBox3d } from "./view3d";
@@ -51,11 +53,11 @@ export function viewCrop(view: ViewElement): Rect {
 
 export function cropIsOn(view: ViewElement): boolean {
   // A schedule is always as big as its rows; a profile view follows its station/elevation bounds; a live diagram as big as what it draws (a stored crop never clips it).
-  return view.viewType !== "schedule" && view.viewType !== "profile" && !view.props?.diagram && view.props?.cropView !== false;
+  return view.viewType !== "schedule" && view.viewType !== "profile" && view.viewType !== "chart" && !view.props?.diagram && view.props?.cropView !== false;
 }
 
 /** Extent of a detail view's drawn lines, notes and dimensions, with a margin; null when nothing is drawn. */
-export function drawnContentExtent(items: readonly DrawingItem[], scale: number, marginMm = 1 * FT): Rect | null {
+export function drawnContentExtent(items: readonly DrawingItem[], scale: number, marginMm = 1 * FT, units?: UnitSystem): Rect | null {
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -75,7 +77,7 @@ export function drawnContentExtent(items: readonly DrawingItem[], scale: number,
       maxY = Math.max(maxY, c.y);
     }
     // Detail shapes (circles, arcs, filled regions, components) beyond raw control points.
-    const detail = detailItemBounds(item, (q) => q);
+    const detail = detailItemBounds(item, (q) => q, units);
     if (detail) {
       minX = Math.min(minX, detail.min.x);
       minY = Math.min(minY, detail.min.y);
@@ -116,17 +118,21 @@ export function profileDefaultCrop(view: Pick<ViewElement, "props">): Rect {
 }
 
 /** The crop that fits the view's content: what "Fit crop to content" sets and what a view with crop off shows. */
-export function fitCrop(model: Pick<ModelState, "elements"> & Partial<Pick<ModelState, "connections">>, view: Pick<ViewElement, "viewType" | "props">, items: readonly DrawingItem[]): Rect {
+export function fitCrop(model: Pick<ModelState, "elements"> & Partial<Pick<ModelState, "connections" | "settings">>, view: Pick<ViewElement, "viewType" | "props">, items: readonly DrawingItem[]): Rect {
   switch (view.viewType) {
     case "section":
     case "elevation":
       return sectionDefaultCrop(view);
     case "profile":
       return profileDefaultCrop(view);
+    case "chart": {
+      const size = view.props?.chart?.size ?? CHART_SIZE_MM.default;
+      return { min: { x: 0, y: -size.y }, max: { x: size.x, y: 0 } };
+    }
     case "detail":
       // A live diagram is drawn at its own size: a paper margin, not a foot of model.
-      if (view.props?.diagram) return drawnContentExtent(items, 1, 8) ?? EMPTY_DIAGRAM_WINDOW;
-      return drawnContentExtent(items, view.props?.scale ?? DEFAULT_DETAIL_SCALE) ?? DEFAULT_DETAIL_CROP;
+      if (view.props?.diagram) return drawnContentExtent(items, 1, 8, unitSystemOf(model)) ?? EMPTY_DIAGRAM_WINDOW;
+      return drawnContentExtent(items, view.props?.scale ?? DEFAULT_DETAIL_SCALE, undefined, unitSystemOf(model)) ?? DEFAULT_DETAIL_CROP;
     case "schedule": {
       // The table's paper size at scale 1, top-left at the origin (y up, like every drawing frame).
       const size = scheduleViewSize(model, view.props) ?? { x: 25.4, y: 25.4 };

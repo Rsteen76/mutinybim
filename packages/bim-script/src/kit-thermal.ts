@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  SPACE_ROLE_KEY,
+  spaceRoleOf,
+  analysisResultOf,
+  analysisResultStatus,
+  analysisResultWords,
   asElementId,
+  elementsOfKind,
   organizationOf,
   siteOf,
+  type AnalysisPart,
+  type AnalysisResultStatus,
+  type AnalysisValue,
   type ElementId,
   type ModelState,
   type OperatingSchedule,
@@ -13,6 +22,16 @@ import {
 import {
   BUILT_IN_WEATHER_STATIONS,
   EPJSON_VERSION,
+  GAIN_KIND_SCHEDULE_PARAM,
+  GAIN_SCHEDULE_PARAM,
+  GAINS_ALWAYS_ON,
+  RETURN_AIR_PATH_PARAM,
+  SPACE_GAIN_PARAM,
+  SPACE_THERMAL_PARAM,
+  UNIT_AIR_ANALYSIS,
+  unitOperatingModel,
+  UNIT_VENTILATION_CHART_ID,
+  VentilationControlRefusal,
   buildApplyScenarioCommands,
   compareScenarios,
   compileModelToEpJson,
@@ -20,7 +39,9 @@ import {
   iecc2021EnvelopeLimits,
   ashrae901LimitSet,
   ashrae901LimitsForClimateZone,
+  resolveRoomGainInputs,
   resolveSiteClimate,
+  savedVentilation,
   synthesizeClimateZoneEpw,
   validateEpJsonDocument,
   verifyEquipmentCutSheet,
@@ -50,10 +71,42 @@ import {
   type ScenarioEvaluationEntry,
   type ThermalLoadBasis,
   type ThermalMassMode,
+  type CompiledVentilation,
+  type SavedVentilation,
+  type UnitOperatingModel,
+  type VentilationChartShows,
+  type VentilationRunOptions,
 } from "@permitzip/bim-pack-thermal";
+import { measureIn, qty, type Measure } from "@permitzip/bim-units";
 import { ScriptRunError, type ScriptContext } from "./context";
+import { units } from "./define";
+import { building, type PlanPoint } from "./kit-building";
+import { documents } from "./kit-documents";
 import type { ScriptAnalysisRequest, ScriptExportRequest } from "./output";
-import { onWorking, onWorkingIfAny } from "./working";
+import { onCompleteWorking, onWorking, onWorkingIfAny, sliceOf } from "./working";
+
+export type {
+  CompiledUnitVentilation,
+  CompiledVentilation,
+  ContaminantRunInput,
+  RoomContaminantInput,
+  SavedVentilation,
+  SavedVentilationDay,
+  UnitControlId,
+  UnitControlValue,
+  UnitModeCapacity,
+  UnitModeKind,
+  UnitOperatingConflict,
+  UnitOperatingGap,
+  UnitOperatingMode,
+  UnitOperatingModel,
+  UnitValue,
+  UnitValueSource,
+  UnitVentilationControlInput,
+  VentilationChartShows,
+  VentilationControl,
+  VentilationRunOptions,
+} from "@permitzip/bim-pack-thermal";
 
 export type {
   DesignOutdoorAirSource,
@@ -132,6 +185,11 @@ export interface CompileEpJsonSpec {
   readonly annual?: boolean | CompileEpJsonAnnualSpec;
   /** Indoor design relative humidity, a fraction in `(0, 1)` (default `0.5`): what the ideal-loads systems dehumidify to in a design-day run. */
   readonly indoorRelativeHumidity?: number;
+  /**
+   * Simulate CO2, one other contaminant and each unit's outdoor airflow control. A unit's control comes from its data
+   * (`PartBuilder.ventilationControl`) or its sequence of operation, unless `units` gives a trial for this run.
+   */
+  readonly ventilation?: VentilationRunOptions;
   /** Include the full epJSON document object in the result (default `true`; pass `false` for compact `ctx.report` payloads). */
   readonly includeEpJson?: boolean;
   /** Maximum number of `surfaceThermalAssemblies` entries returned (default `50`, max `500`). */
@@ -189,6 +247,8 @@ export interface CompileEpJsonSummary {
    */
   readonly splitRooms: readonly EpJsonSplitRoom[];
   readonly hvacTopology?: HvacTopologySummary;
+  /** Each unit's outdoor airflow control as compiled, and where it was read, when `ventilation` asked for it. */
+  readonly ventilation?: CompiledVentilation;
   readonly annualRunPeriod?: EpJsonCompileResult["annualRunPeriod"];
   /** The site's climate zone and where it came from; `warning` is set unless it was authored. */
   readonly climate: ResolvedSiteClimate;
@@ -218,6 +278,41 @@ export interface CompileEpJsonResult {
   readonly warnings: readonly string[];
   readonly surfaceThermalAssemblies: Readonly<Record<string, CompiledSurfaceThermalAssemblySummary>>;
   readonly buildingNorthAxisDeg: number;
+}
+
+/** The hours of rooms' people, lights and equipment (`thermal.roomGainSchedule`). */
+export interface RoomGainScheduleSpec {
+  readonly rooms: readonly string[];
+  /** An operating schedule's key, `"always_on"` for rooms that run all night, or null to follow the unit that serves them. */
+  readonly schedule: string | null;
+  /** Only the people, the lights or the equipment. With null they follow the room's shared hours again. Left out: the shared hours of all three. */
+  readonly only?: "people" | "lighting" | "equipment";
+}
+
+/** A ceiling return plenum over rooms on one level (`thermal.returnPlenum`). */
+export interface ReturnPlenumSpec {
+  /** The rooms under it, all on one level. Each takes `ceilingHeight` as its ceiling. */
+  readonly rooms: readonly string[];
+  /** The plenum's plan outline: the outside of the rooms it covers. */
+  readonly outline: readonly PlanPoint[];
+  /** Height of the ceiling above the rooms' floor. The plenum starts here. */
+  readonly ceilingHeight: Measure;
+  /** From the ceiling to the underside of the roof or floor above. */
+  readonly depth: Measure;
+  /** Room number for the plenum space, such as "PL-1". */
+  readonly number: string;
+  /** Default "Return plenum". */
+  readonly name?: string;
+  /** Rooms under it that return their air in duct instead. */
+  readonly ductedRooms?: readonly string[];
+  /** Percent of lighting heat carried off by return air. Omit to keep each room's setting. With its radiant and visible shares, the total must be at most 100%. */
+  readonly lightingToReturnPct?: number;
+}
+
+export interface ReturnPlenumPlaced {
+  readonly spaceId: string;
+  /** The ceiling level it stands on: made here unless one was already at that height. */
+  readonly levelId: string;
 }
 
 export interface ExportEpJsonSpec {
@@ -261,10 +356,17 @@ export interface RunEnergyPlusSpec {
   readonly indoorHeatingTempC?: number;
   /** Indoor design relative humidity fraction in `(0, 1)`. */
   readonly indoorRelativeHumidity?: number;
-  /** Supply-air cooling ΔT across zone in K. */
+  /** Room air less supply air in cooling, K. EnergyPlus sizes each room's cooling airflow with it. Omit for 12.8 °C (55 °F) supply air. */
   readonly supplyAirDeltaTC?: number;
+  /** Supply air less room air in heating, K. EnergyPlus sizes each room's heating airflow with it. Omit for 40 °C (104 °F) supply air. */
+  readonly supplyAirHeatingDeltaTC?: number;
   /** Envelope infiltration rate in air changes per hour (ACH). */
   readonly infiltrationAch?: number;
+  /**
+   * Simulate CO2, one other contaminant and each unit's outdoor airflow control, and report them by room and unit
+   * (`summary.ventilation`). With `writeback`, `ventilationResult` reads them from the model. Design-day runs only.
+   */
+  readonly ventilation?: VentilationRunOptions;
   /** Worker request timeout in milliseconds. */
   readonly timeoutMs?: number;
   /**
@@ -273,6 +375,41 @@ export interface RunEnergyPlusSpec {
    * or partly solved space is left as it is and listed in the summary's `writebackSkipped`.
    */
   readonly writeback?: boolean;
+}
+
+/** What `placeVentilationChart` draws. */
+export interface VentilationChartSpec {
+  readonly unit: string | { readonly id: string };
+  /** `co2`: the unit's sensor against its most crowded room. `outdoor_air`: the airflow against what the rooms need. */
+  readonly show: VentilationChartShows;
+  /** A design day from `ventilationResult`. Absent: the one with the most CO2. */
+  readonly designDay?: string;
+  readonly id?: string;
+  readonly title?: string;
+}
+
+/** The model compiled, with missing CO2 or ventilation inputs refused in the kit's own words. */
+function compileOrRefuse(where: string, model: ModelState, options: EpJsonCompileOptions): EpJsonCompileResult {
+  try {
+    return compileModelToEpJson(model, options);
+  } catch (error) {
+    if (error instanceof VentilationControlRefusal) throw new ScriptRunError(`${where}: ${error.message}`);
+    throw error;
+  }
+}
+
+/** The saved EnergyPlus result of one packaged unit. */
+export interface UnitAirStatesSummary {
+  /** `out_of_date`: the unit, a room or another input changed after the run. `not_simulated`: no result is saved. */
+  readonly status: AnalysisResultStatus | "not_simulated";
+  /** Engine, version, date and who ran it. */
+  readonly run: string | null;
+  /** The air leaving each section, and the coil and fan duty, by mode, in SI units. A `null` value gives its `reason`. */
+  readonly values: readonly AnalysisValue[];
+  /** The EnergyPlus object behind each section. A null `sectionId` is about the whole unit. */
+  readonly parts: readonly AnalysisPart[];
+  /** The timestep read for each mode, where the part and the simulation differ, and what is not simulated. */
+  readonly notes: readonly string[];
 }
 
 export interface WeatherStationDescriptor {
@@ -443,6 +580,77 @@ function ensureEpJsonFileName(raw: string): string {
 
 export const thermal = {
   /**
+   * Draws a ceiling return plenum over rooms: a space on a ceiling level, with
+   * the role `"plenum"`. Check the compiled return path separately from
+   * outdoor air. EnergyPlus reports the sensible change to the outlet as
+   * `heatPickupW`. For a separate selection at the same hour, pass only
+   * verified recirculated gain as `plenumHeat: units.of("thermal_power", watts, "W")`.
+   * Do not count lighting twice or add a pickup to an existing coil result.
+   * Read all elements (`reads: { all: true }`).
+   */
+  returnPlenum(ctx: ScriptContext, spec: ReturnPlenumSpec): ReturnPlenumPlaced {
+    const what = "thermal.returnPlenum";
+    const pct = spec.lightingToReturnPct;
+    if (pct !== undefined && !(Number.isFinite(pct) && pct >= 0 && pct <= 100)) throw new ScriptRunError(`${what}: lightingToReturnPct is a percent from 0 to 100, such as 30.`);
+    if (spec.ceilingHeight.kind !== "length" || spec.depth.kind !== "length") throw new ScriptRunError(`${what}: ceilingHeight and depth are lengths, such as units.ft(9).`);
+    const ceilingMm = measureIn(spec.ceilingHeight, "mm");
+    if (!(ceilingMm > 0) || !(measureIn(spec.depth, "mm") > 0)) throw new ScriptRunError(`${what}: ceilingHeight and depth must both be more than zero.`);
+    if (new Set(spec.rooms).size !== spec.rooms.length) throw new ScriptRunError(`${what}: list each room only once.`);
+    const stray = (spec.ductedRooms ?? []).filter((id) => !spec.rooms.includes(id));
+    if (stray.length > 0) throw new ScriptRunError(`${what}: ${stray.join(", ")} is in ductedRooms but not in rooms.`);
+    const { floor, ceiling } = onWorking(ctx, what, (model) => {
+      const levels = spec.rooms.map((id) => {
+        const room = model.elements[asElementId(id)];
+        if (room?.kind !== "space") throw new ScriptRunError(`${what}: "${id}" isn't a room this script read or made.`);
+        if (spaceRoleOf(room) === "plenum") throw new ScriptRunError(`${what}: "${id}" is already a plenum. Name a room below it.`);
+        if (pct !== undefined) {
+          // Check the complete lighting split before changing any of the rooms or drawing the plenum.
+          const { lightingToReturnPct, lightingRadiantPct, lightingVisiblePct } = SPACE_GAIN_PARAM;
+          const [problem] = resolveRoomGainInputs({
+            [lightingToReturnPct]: pct,
+            [lightingRadiantPct]: room.values?.[lightingRadiantPct],
+            [lightingVisiblePct]: room.values?.[lightingVisiblePct],
+          }, undefined).problems;
+          if (problem) throw new ScriptRunError(`${what}: check room "${id}". Its return, radiant and visible lighting shares must each be from 0 to 100% and total at most 100%.`);
+        }
+        const on = room.levelId ? model.elements[room.levelId] : undefined;
+        if (on?.kind !== "level") throw new ScriptRunError(`${what}: room "${id}" is on no level.`);
+        return on;
+      });
+      const [first] = levels;
+      if (!first) throw new ScriptRunError(`${what}: name at least one room.`);
+      if (levels.some((l) => l.id !== first.id)) throw new ScriptRunError(`${what}: the rooms are on more than one level. Draw one plenum for each level.`);
+      const top = first.elevationMm + ceilingMm;
+      return { floor: first, ceiling: elementsOfKind(model.elements, "level").find((l) => Math.abs(l.elevationMm - top) < 1)?.id };
+    });
+    const levelId = ceiling ?? building.level(ctx, { name: `${floor.name} ceiling`, elevation: units.mm(floor.elevationMm + ceilingMm), buildingStory: false });
+    for (const id of spec.rooms) building.editSpace(ctx, id, { ceilingHeight: spec.ceilingHeight });
+    const spaceId = building.space(ctx, { level: levelId, number: spec.number, name: spec.name ?? "Return plenum", outline: spec.outline, ceilingHeight: spec.depth });
+    ctx.edit({ type: "set_element_values", elementIds: [asElementId(spaceId)], values: { [SPACE_ROLE_KEY]: "plenum" } });
+    if (spec.ductedRooms?.length) ctx.edit({ type: "set_element_values", elementIds: spec.ductedRooms.map(asElementId), values: { [RETURN_AIR_PATH_PARAM]: "ducted" } });
+    if (pct !== undefined) ctx.edit({ type: "set_element_values", elementIds: spec.rooms.map(asElementId), values: { [SPACE_THERMAL_PARAM.lightingToReturnPct]: pct } });
+    return { spaceId, levelId };
+  },
+  /**
+   * Sets when rooms' people, lights and equipment run on a cooling design day
+   * and in a weather-file run. Rooms without a setting follow the operating schedule of the unit their
+   * zone names. Use `"always_on"` for a server room, and `only` for the hours of
+   * one of the three. Make a schedule with `thermal.upsertSchedule`.
+   */
+  roomGainSchedule(ctx: ScriptContext, spec: RoomGainScheduleSpec): void {
+    const what = "thermal.roomGainSchedule";
+    if (spec.rooms.length === 0) throw new ScriptRunError(`${what}: name at least one room.`);
+    const key = spec.schedule?.trim();
+    if (key === "") throw new ScriptRunError(`${what}: name an operating schedule, "${GAINS_ALWAYS_ON}", or null.`);
+    onWorking(ctx, what, (model) => {
+      for (const id of spec.rooms) if (model.elements[asElementId(id)]?.kind !== "space") throw new ScriptRunError(`${what}: "${id}" isn't a room this script read or made.`);
+      if (!key || key === GAINS_ALWAYS_ON) return;
+      const type = organizationOf(model).operatingScheduleByKey.get(key)?.entry.schedule.valueType;
+      if (type !== "fraction" && type !== "on_off") throw new ScriptRunError(`${what}: "${key}" isn't an operating schedule of shares from 0 to 1 in this model. Make one with thermal.upsertSchedule, and read it.`);
+    });
+    ctx.edit({ type: "set_element_values", elementIds: spec.rooms.map(asElementId), values: { [spec.only ? GAIN_KIND_SCHEDULE_PARAM[spec.only] : GAIN_SCHEDULE_PARAM]: key ?? null } });
+  },
+  /**
    * Pure synchronous in-script EnergyPlus 26.1 epJSON compilation on the script's
    * working model. Supports `hvacMode` (`"ideal_loads" | "auto" | "detailed"`),
    * `hvacOptions`, and offline annual 8,760-hr EPW RunPeriod synthesis via
@@ -472,8 +680,9 @@ export const thermal = {
         ...(opts.hvacOptions !== undefined ? { hvacOptions: opts.hvacOptions } : {}),
         ...(annualOpts !== undefined ? { annual: annualOpts } : {}),
         ...(opts.indoorRelativeHumidity !== undefined ? { indoorRelativeHumidity: opts.indoorRelativeHumidity } : {}),
+        ...(opts.ventilation !== undefined ? { ventilation: opts.ventilation } : {}),
       };
-      const compiled = compileModelToEpJson(model, compileOpts);
+      const compiled = compileOrRefuse("thermal.compileEpJson", model, compileOpts);
       const validation = validateEpJsonDocument(compiled.epJson);
 
       const maxAssemblies = Math.max(
@@ -509,15 +718,26 @@ export const thermal = {
         assemblyCount += 1;
       }
 
-      const allWarnings = [
+      // Validation only sees the exported objects. A missing window can leave a valid opaque wall.
+      const slice = sliceOf(ctx);
+      const coverage = slice?.areaOnly
+        ? "This epJSON covers a partial model limited to one level or zone. Open the whole model to check building totals."
+        : slice && !slice.complete
+          ? "This epJSON may cover only a partial model. Check for missing openings or equipment. Set reads: { all: true } to check the whole model."
+          : undefined;
+      const warnings = [
+        ...(coverage ? [coverage] : []),
         ...(annualResolved?.warning ? [annualResolved.warning] : []),
         ...compiled.warnings,
         ...validation.warnings.map((w) => `${w.path}: ${w.message}`),
       ];
-      const warnings =
-        allWarnings.length <= maxWarnings
-          ? allWarnings
-          : [...allWarnings.slice(0, maxWarnings - 1), `${allWarnings.length - (maxWarnings - 1)} additional warning(s) omitted.`];
+      if (warnings.length > maxWarnings) {
+        const omitted = warnings.length - maxWarnings + 1;
+        const last = coverage && maxWarnings === 1
+          ? `${coverage} ${omitted - 1} additional warning(s) omitted.`
+          : `${omitted} additional warning(s) omitted.`;
+        warnings.splice(maxWarnings - 1, omitted, last);
+      }
 
       const summary: CompileEpJsonSummary = {
         version: opts.version?.trim() || EPJSON_VERSION,
@@ -535,6 +755,7 @@ export const thermal = {
         openingFits: compiled.openingFits.slice(0, MAX_REPORTED_OPENING_FITS),
         splitRooms: compiled.splitRooms.slice(0, MAX_REPORTED_SPLIT_ROOMS),
         ...(compiled.hvacTopology !== undefined ? { hvacTopology: compiled.hvacTopology } : {}),
+        ...(compiled.ventilation !== undefined ? { ventilation: compiled.ventilation } : {}),
         ...(compiled.annualRunPeriod !== undefined ? { annualRunPeriod: compiled.annualRunPeriod } : {}),
         climate: compiled.climate,
         defaultDesignDays: compiled.defaultDesignDays,
@@ -621,6 +842,7 @@ export const thermal = {
     assertFiniteOptional(opts.indoorHeatingTempC, "indoorHeatingTempC", { min: 5, max: 35 });
     assertFiniteOptional(opts.indoorRelativeHumidity, "indoorRelativeHumidity", { exclusiveMin: 0, exclusiveMax: 1 });
     assertFiniteOptional(opts.supplyAirDeltaTC, "supplyAirDeltaTC", { exclusiveMin: 0, max: 40 });
+    assertFiniteOptional(opts.supplyAirHeatingDeltaTC, "supplyAirHeatingDeltaTC", { exclusiveMin: 0, max: 60 });
     assertFiniteOptional(opts.infiltrationAch, "infiltrationAch", { min: 0, max: 50 });
     assertFiniteOptional(opts.timeoutMs, "timeoutMs", { min: 1_000, max: 600_000 });
     const runPeriod = validateRunPeriod(opts.runPeriod);
@@ -648,7 +870,9 @@ export const thermal = {
       ...(opts.indoorHeatingTempC !== undefined ? { indoorHeatingTempC: opts.indoorHeatingTempC } : {}),
       ...(opts.indoorRelativeHumidity !== undefined ? { indoorRelativeHumidity: opts.indoorRelativeHumidity } : {}),
       ...(opts.supplyAirDeltaTC !== undefined ? { supplyAirDeltaTC: opts.supplyAirDeltaTC } : {}),
+      ...(opts.supplyAirHeatingDeltaTC !== undefined ? { supplyAirHeatingDeltaTC: opts.supplyAirHeatingDeltaTC } : {}),
       ...(opts.infiltrationAch !== undefined ? { infiltrationAch: opts.infiltrationAch } : {}),
+      ...(opts.ventilation !== undefined ? { ventilation: opts.ventilation } : {}),
       ...(opts.timeoutMs !== undefined ? { timeoutMs: Math.round(opts.timeoutMs) } : {}),
     };
 
@@ -664,6 +888,65 @@ export const thermal = {
     };
     ctx.analyze(req);
     return req;
+  },
+
+  /**
+   * How a packaged unit runs: each mode with its supply airflow, outdoor
+   * airflow and capacity, and the settings that move it between them, each
+   * with where it came from (`unit`, `sequence`, `run` or `assumed`). A value
+   * nobody states is null and listed in `gaps` with how to set it. `conflicts`
+   * lists settings the unit's data and its sequence of operation disagree on;
+   * the unit's data is used. `compileEpJson` and `runEnergyPlus` read the same
+   * model, and add the heating a unit gets only through its connections, such
+   * as an outdoor unit or hot water piping. Read all elements (`reads: { all: true }`).
+   */
+  unitOperatingModel(ctx: ScriptContext, unit: string | { readonly id: string }, run: { readonly indoorRelativeHumidity?: number } = {}): UnitOperatingModel {
+    const what = "thermal.unitOperatingModel";
+    const { indoorRelativeHumidity: rh } = run;
+    if (rh !== undefined && !(Number.isFinite(rh) && rh > 0 && rh < 1)) throw new ScriptRunError(`${what}: indoorRelativeHumidity is a fraction between 0 and 1, such as 0.55.`);
+    return onCompleteWorking(ctx, what, (model): UnitOperatingModel => {
+      const id = (typeof unit === "string" ? unit : unit.id).trim();
+      const found = unitOperatingModel(model.elements, id, rh === undefined ? {} : { indoorRelativeHumidity: qty("ratio", rh, "1") });
+      if (!found) throw new ScriptRunError(`${what}: there is no placed unit ${id} in the model.`);
+      return found;
+    });
+  },
+
+  /**
+   * The saved EnergyPlus result of one packaged unit: the air leaving each of
+   * its sections in each mode, and the EnergyPlus object behind each section.
+   * `runEnergyPlus({ hvacMode: "auto", writeback: true })` saves it.
+   */
+  unitAirStates(ctx: ScriptContext, unit: string | { readonly id: string }): UnitAirStatesSummary {
+    return onCompleteWorking(ctx, "thermal.unitAirStates", (model): UnitAirStatesSummary => {
+      const id = asElementId((typeof unit === "string" ? unit : unit.id).trim());
+      if (model.elements[id]?.kind !== "part") throw new ScriptRunError(`thermal.unitAirStates: there is no placed unit ${id} in the model.`);
+      const saved = analysisResultOf(model.elements, id, UNIT_AIR_ANALYSIS);
+      if (!saved) return { status: "not_simulated", run: null, values: [], parts: [], notes: [] };
+      return { status: analysisResultStatus(model, saved), run: analysisResultWords(saved), values: saved.values, parts: saved.parts, notes: saved.notes };
+    });
+  },
+
+  /**
+   * The saved CO2 and outdoor airflow of a unit, or the CO2 of a room, by
+   * design day and hour. `runEnergyPlus({ ventilation, writeback: true })` saves them.
+   */
+  ventilationResult(ctx: ScriptContext, unitOrRoom: string | { readonly id: string }): SavedVentilation {
+    return onCompleteWorking(ctx, "thermal.ventilationResult", (model): SavedVentilation => {
+      const id = asElementId((typeof unitOrRoom === "string" ? unitOrRoom : unitOrRoom.id).trim());
+      const kind = model.elements[id]?.kind;
+      if (kind !== "part" && kind !== "space") throw new ScriptRunError(`thermal.ventilationResult: ${id} isn't a placed unit or a room in the model.`);
+      return savedVentilation(model, id);
+    });
+  },
+
+  /** Places a live chart of a unit's saved CO2 or outdoor airflow over a design day. It says so when the model changed after the run. */
+  placeVentilationChart(ctx: ScriptContext, sheet: string, box: { readonly x: Measure; readonly y: Measure; readonly width: Measure; readonly height: Measure }, spec: VentilationChartSpec): string {
+    return documents.placeChart(ctx, sheet, UNIT_VENTILATION_CHART_ID, box, {
+      ...(spec.id !== undefined ? { id: spec.id } : {}),
+      ...(spec.title !== undefined ? { title: spec.title } : {}),
+      params: { unit: typeof spec.unit === "string" ? spec.unit : spec.unit.id, show: spec.show, ...(spec.designDay !== undefined ? { designDay: spec.designDay } : {}) },
+    });
   },
 
   /**

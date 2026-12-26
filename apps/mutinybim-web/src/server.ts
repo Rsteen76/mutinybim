@@ -7,6 +7,7 @@ import { valueOrThrow } from "@permitzip/bim-object-store/result";
 import { createLocalWebStorage } from "./web-storage";
 import { createApp } from "./app";
 import { startWebApp } from "./host-adapter";
+import { watchLoopDelay } from "./loop-delay";
 import { prepareStarterTemplates } from "./models";
 import { configuredReviews } from "./review-provider";
 import { parseStorage, readConfig, senderDomain } from "./config";
@@ -60,12 +61,14 @@ const app = await startWebApp(createApp, config, {
 });
 
 let stopping = false;
+let stopWatchingLoop: (() => void) | undefined;
 async function stop(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log(`[mutinybim-web] ${signal}: saving open models and stopping`);
   try {
     clearInterval(timer);
+    stopWatchingLoop?.();
     await cleanup;
     await app.close();
     process.exit(0);
@@ -77,14 +80,16 @@ async function stop(signal: string): Promise<void> {
 process.on("SIGINT", () => void stop("SIGINT"));
 process.on("SIGTERM", () => void stop("SIGTERM"));
 
-// Build the sample starter before listening: the first model made from it is
+// Get the sample starter ready before listening: the first model made from it is
 // then a copy, not a full Showcase build that would hold up every other request.
+// The image keeps one already built; without it, this takes most of the start.
 // Starter cards never need it (they read the outline the seed declares).
-const starterTemplatesMs = prepareStarterTemplates();
+const starterTemplatesMs = prepareStarterTemplates(process.env.MUTINYBIM_WEB_STARTER_TEMPLATE);
 
 app
   .listen()
   .then(() => {
+    if (!stopping) stopWatchingLoop = watchLoopDelay();
     console.log(`[mutinybim-web] MutinyBIM at ${config.origin} (listening on ${config.host}:${config.port})`, {
       data: config.dataDir,
       storage: settings ? { bucket: settings.bucket, host: settings.endpoint.host, downloads: settings.downloads } : "disk",

@@ -1,4 +1,4 @@
-import { branchApprovalsOf, canonicalJson, managedRecordsChanged, planCommit, type BranchWrite, type Changeset, type ManagedRecordChange, type CommandRequest, type CommitDecision, type ModelState, type ServerCommandContext, type UpgradePolicy } from "@permitzip/bim-kernel";
+import { branchApprovalsOf, canonicalJson, managedRecordsChanged, PARTS_DATUM_FRAMES_FEATURE, PARTS_SAVED_SLIDER_FEATURE, planCommit, type BranchWrite, type Changeset, type ManagedRecordChange, type CommandRequest, type CommitDecision, type ModelState, type ServerCommandContext, type UpgradePolicy } from "@permitzip/bim-kernel";
 import { decideWithUpgrades } from "./upgrade-policy";
 import { isPipelinedStore, type DecidedCommit, type PipelinedCommitStore } from "./group-commit";
 import { PipelineBrokenError, StaleLeaseError, keyReusedOutcome, mergeHistory, withoutCommandDigest, type CommitOutcome, type CommitStore, type StoreHeadSnapshot } from "./store";
@@ -182,7 +182,7 @@ export class Sequencer {
       if (answer) return answer;
       // The queue holds only the decision; the durable write happens behind it, so the next edit decides at once.
       const decided = this.queue.then(() => this.decide(group.store, request, earlierChanges, digest, server));
-      this.queue = decided.catch((err) => console.error("[bim-sync] decide failed", { key: request.idempotencyKey, err }));
+      this.queue = decided.catch((err: unknown) => console.error("[bim-sync] decide failed", { key: request.idempotencyKey, err }));
       return decided.then((d) => d.durable);
     });
     this.inflight.set(request.idempotencyKey, outcome);
@@ -207,9 +207,20 @@ export class Sequencer {
     if (this.broken) throw this.broken;
   }
 
+  /** Every edit sent so far is decided and durable (or the pipeline is broken and this throws). Reads nothing. */
+  async settled(): Promise<void> {
+    if (!this.group) {
+      await this.queue;
+      return;
+    }
+    // A submit starts its prior-outcome and history reads before joining the
+    // decision queue. Include those requests too, without waiting on later ones.
+    await Promise.all([this.queue.then(() => this.drain()), ...this.inflight.values()]);
+  }
+
   /** Complete model-linked state at the current durable head, captured atomically. */
   async exportSnapshot(): Promise<ExportSnapshot> {
-    if (this.group) await this.queue.then(() => this.drain());
+    await this.settled();
     const model = await this.store.head();
     return { revision: model.revision, model, canonical: canonicalJson(model) };
   }
@@ -256,6 +267,32 @@ export class Sequencer {
       const decision = decideWithUpgrades(request.command, this._upgradePolicy, () =>
         planCommit(head, sinceBase, request, undefined, earlier ? mergeHistory(earlier, sinceBase) : sinceBase, server),
       );
+      // Undo restores whole records with schema upgrades suspended. Check the
+      // proposed inverse here while the head and the negotiated policy are known.
+      if (decision.ok && request.command.type === "undo") {
+        const guardFrames = !this._upgradePolicy(PARTS_DATUM_FRAMES_FEATURE);
+        const guardSliders = !this._upgradePolicy(PARTS_SAVED_SLIDER_FEATURE);
+        if (guardFrames || guardSliders) {
+          const { elements, removedIds } = decision.changeset;
+          for (const id of [...elements.map(el => el.id), ...(removedIds ?? [])]) {
+            const prior = head.elements[id];
+            const next = decision.model.elements[id];
+            if (guardFrames && (prior?.kind === "part_type" || next?.kind === "part_type")) {
+              const a = prior?.kind === "part_type" ? prior.definition.datumFrames : undefined;
+              const b = next?.kind === "part_type" ? next.definition.datumFrames : undefined;
+              if (a !== b && canonicalJson(a ?? []) !== canonicalJson(b ?? [])) {
+                return { ok: false, error: { code: "undo_refused", message: "This undo changes named datum frames. Update the connected apps before undoing it.", elementIds: [id] } };
+              }
+            }
+            if (guardSliders) {
+              const a = prior?.kind === "part" ? prior.straightSlider : undefined;
+              const b = next?.kind === "part" ? next.straightSlider : undefined;
+              if (a === b || canonicalJson(a ?? null) === canonicalJson(b ?? null)) continue;
+              return { ok: false, error: { code: "undo_refused", message: "This undo changes a saved slider. Update the connected apps before undoing it.", elementIds: [id] } };
+            }
+          }
+        }
+      }
       // Decided against what the edit actually changes, so an undo, a batch or a merge is held to the same rule as a save.
       if (decision.ok && server.managerRequired) {
         const managed = managedRecordsChanged(decision.changeset);
@@ -268,6 +305,13 @@ export class Sequencer {
       }
       return decision;
     };
+  }
+
+  /** What this command would change if it were saved now, under the same rules. Nothing is kept and nobody is told. */
+  async propose(request: CommandRequest, server: SubmissionContext = {}): Promise<CommitDecision> {
+    const earlier = await this.earlierFor(request);
+    const head = await this.store.head();
+    return this.plan({ ...request, baseRevision: head.revision }, earlier, server)(head, []);
   }
 
   /** Undo inverts a committed changeset and must see everything after it. Committed changesets never change. */
@@ -285,7 +329,7 @@ export class Sequencer {
       return result.outcome;
     });
     // Keep the chain alive after a failure; the caller still sees the rejection.
-    this.queue = run.catch((err) => console.error("[bim-sync] submit failed", { key: request.idempotencyKey, err }));
+    this.queue = run.catch((err: unknown) => console.error("[bim-sync] submit failed", { key: request.idempotencyKey, err }));
     return run;
   }
 

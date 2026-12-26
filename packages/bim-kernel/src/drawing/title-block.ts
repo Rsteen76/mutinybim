@@ -8,7 +8,7 @@ import { sheetFieldValues } from "../project-parameters";
 import { DEFAULT_PARTITION, DEFAULT_SETTINGS, asElementId, asRevision, type ModelState, type Sheet, type Vec2, type ViewElement } from "../types";
 import { drawNorthArrow } from "./north";
 import { TITLE_BLOCK_MIN_CAP_MM, fitTitleBlockText, type TitleBlockFitRecord, type TitleBlockFitSpec } from "./title-block-fit";
-import type { Primitive, SceneFont, SheetScene } from "./sheet";
+import { lineWidthMm, type Primitive, type SceneFont, type SheetScene } from "./sheet";
 import type { SheetImage } from "../annotation/figures";
 import {
   titleBlockDrawingArea,
@@ -579,19 +579,31 @@ export function drawTitleBlock(model: ModelState, sheet: Sheet, def: TitleBlockD
   const borderTop = def.marginsMm.top;
   const borderRight = def.paperMm.x - def.marginsMm.right;
   const borderBottom = def.paperMm.y - def.marginsMm.bottom;
-  prims.push({
-    kind: "rect",
-    at: { x: borderLeft, y: borderTop },
-    size: { x: borderRight - borderLeft, y: borderBottom - borderTop },
-    pen: "heavy",
-    widthMm: def.lines.borderMm,
-    color: ink,
-  });
-  if (orientation === "bottom") {
-    rule({ x: strip.left, y: strip.top }, { x: strip.right, y: strip.top }, def.lines.borderMm);
+  const edges = def.borderStyles;
+  const edge = (a: Vec2, b: Vec2, style = "solid") => {
+    if (style === "hidden") return;
+    prims.push({ kind: "line", a, b, pen: "heavy", widthMm: def.lines.borderMm, color: ink, ...(style === "dashed" ? { dash: [2, 1.5] } : {}) });
+  };
+  const tl = { x: borderLeft, y: borderTop };
+  const tr = { x: borderRight, y: borderTop };
+  const bl = { x: borderLeft, y: borderBottom };
+  const br = { x: borderRight, y: borderBottom };
+  if ([edges?.top, edges?.right, edges?.bottom, edges?.left].every((style) => !style || style === "solid")) {
+    // Preserve the closed path and joined corners of existing frames.
+    prims.push({
+      kind: "rect", at: tl, size: { x: borderRight - borderLeft, y: borderBottom - borderTop },
+      pen: "heavy", widthMm: def.lines.borderMm, color: ink,
+    });
   } else {
-    rule({ x: strip.left, y: strip.top }, { x: strip.left, y: strip.bottom }, def.lines.borderMm);
+    edge(tl, tr, edges?.top);
+    edge(tr, br, edges?.right);
+    edge(bl, br, edges?.bottom);
+    edge(tl, bl, edges?.left);
   }
+  const start = { x: strip.left, y: strip.top };
+  const stop = orientation === "bottom" ? { x: strip.right, y: strip.top } : { x: strip.left, y: strip.bottom };
+  if (!edges?.strip || edges.strip === "solid") rule(start, stop, def.lines.borderMm);
+  else edge(start, stop, edges.strip);
 
   // Compute slot frames along the primary strip axis.
   const frames: DrawnTitleBlockSlotFrame[] = [];
@@ -803,7 +815,14 @@ export function drawTitleBlock(model: ModelState, sheet: Sheet, def: TitleBlockD
       }
     }
   });
-  return { primitives: prims, fonts: titleBlockSceneFonts(def), ...(codeSlot ? { codeSlot } : {}), slots: frames, fits, images };
+  // Zero, negative, or non-finite stroke widths are invisible in SVG and print as device hairlines (or corrupt streams) in PDF.
+  // Omit them from both outputs, preserving fills, text, and positively weighted linework.
+  const primitives = prims.filter((p) => {
+    if (p.kind !== "line" && p.kind !== "rect" && p.kind !== "circle") return true;
+    const w = lineWidthMm(p);
+    return Number.isFinite(w) && w > 0;
+  });
+  return { primitives, fonts: titleBlockSceneFonts(def), ...(codeSlot ? { codeSlot } : {}), slots: frames, fits, images };
 }
 
 /** A graphic slot's pictures on paper: placed from the slot's top-left, cut to the slot so one drawn too big never covers the next slot. */

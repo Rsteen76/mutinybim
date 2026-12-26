@@ -2,9 +2,14 @@
 
 import { useEffect, useId, useMemo, useState } from 'react'
 import { ArrowDown, ArrowUp, Copy, Download, Plus, Trash2, Upload } from 'lucide-react'
+import { AlignmentGuides } from './AlignmentGuides'
+import { Checkbox } from '../../ui/checkbox'
 import { toast } from 'sonner'
 import {
+  DEFAULT_ALIGNMENT_GUIDES,
+  sheetAlignmentGuides,
   TONE_GREY,
+  baselineDropMm,
   buildTitleBlockPreviewScene,
   fillGrey,
   lineWidthMm,
@@ -166,7 +171,7 @@ export function TitleBlockSvgPreview({
       case 'text': {
         const face = p.font ? fontById.get(p.font) : undefined
         const fontSize = p.size / (face?.capHeight ?? 0.72)
-        const baselineY = p.vAlign === 'middle' ? p.at.y + p.size * 0.35 : p.at.y
+        const baselineY = p.at.y + baselineDropMm(p)
         return (
           <text
             key={idx}
@@ -229,6 +234,9 @@ export function TitleBlockSvgPreview({
           ) : null,
         )}
         {scene.primitives.map(renderPrimitive)}
+        {!compact && definition.alignmentGuides && <AlignmentGuides grid={sheetAlignmentGuides({
+          props: { titleBlockRow: { id: 'preview', name: 'Preview', revision: 1, definition }, showAlignmentGuides: true },
+        })} />}
       </svg>
     </div>
   )
@@ -610,6 +618,66 @@ export function TitleBlockGraphicDialog({
                   <Input id="tb-name" value={name} maxLength={200} onChange={(e) => setName(e.target.value)} />
                 </Field>
 
+                <fieldset className="flex flex-col gap-2">
+                  <legend className="text-sm font-medium">Printed borders</legend>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(['left', 'top', 'right', 'bottom', 'strip'] as const).map(edge => (
+                      <Field key={edge}>
+                        <Label htmlFor={'tb-border-' + edge}>{edge === 'strip' ? 'Title strip' : edge.charAt(0).toUpperCase() + edge.slice(1)}</Label>
+                        <NativeSelect id={'tb-border-' + edge} value={draft.borderStyles?.[edge] ?? 'solid'}
+                          onChange={event => {
+                            const style = event.target.value
+                            if (style !== 'solid' && style !== 'dashed' && style !== 'hidden') return
+                            setDraft(prev => {
+                              const borderStyles = { ...prev.borderStyles }
+                              if (style === 'solid') delete borderStyles[edge]
+                              else borderStyles[edge] = style
+                              const { borderStyles: _previous, ...rest } = prev
+                              return Object.keys(borderStyles).length ? { ...rest, borderStyles } : rest
+                            })
+                          }}>
+                          <option value="solid">Solid</option>
+                          <option value="dashed">Dashed</option>
+                          <option value="hidden">Hidden</option>
+                        </NativeSelect>
+                      </Field>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <fieldset className="flex flex-col gap-2">
+                  <legend className="text-sm font-medium">Alignment guides</legend>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(['columns', 'rows'] as const).map(axis => (
+                      <Field key={axis}>
+                        <Label htmlFor={'tb-' + axis}>{axis === 'columns' ? 'Columns' : 'Rows'}</Label>
+                        <NativeSelect id={'tb-' + axis} value={(draft.alignmentGuides ?? DEFAULT_ALIGNMENT_GUIDES)[axis]}
+                          onChange={event => {
+                            const count = Number(event.target.value)
+                            setDraft(prev => ({ ...prev, alignmentGuides: { ...(prev.alignmentGuides ?? DEFAULT_ALIGNMENT_GUIDES), [axis]: count } }))
+                          }}>
+                          {Array.from({ length: 24 }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+                        </NativeSelect>
+                      </Field>
+                    ))}
+                  </div>
+                  <Label>
+                    <Checkbox checked={(draft.alignmentGuides ?? DEFAULT_ALIGNMENT_GUIDES).centerlines}
+                      onCheckedChange={value => setDraft(prev => ({ ...prev, alignmentGuides: { ...(prev.alignmentGuides ?? DEFAULT_ALIGNMENT_GUIDES), centerlines: value === true } }))} />
+                    Include centerlines
+                  </Label>
+                  <Field>
+                    <Label htmlFor="tb-header-offset">Header guide below each row top (mm)</Label>
+                    <Input id="tb-header-offset" type="number" min={0} max={3000} step="any" placeholder="Off"
+                      value={draft.alignmentGuides?.headerOffsetMm ?? ''}
+                      onChange={event => {
+                        const offset = Number(event.target.value)
+                        setDraft(prev => ({ ...prev, alignmentGuides: { ...(prev.alignmentGuides ?? DEFAULT_ALIGNMENT_GUIDES), headerOffsetMm: offset || undefined } }))
+                      }} />
+                    <p className="text-xs text-muted-foreground">Leave blank to hide. Guides appear where the offset fits inside a row.</p>
+                  </Field>
+                  <p className="text-xs text-muted-foreground">Show guides in each sheet’s properties to snap to them. They never print.</p>
+                </fieldset>
                 <div className="grid grid-cols-2 gap-2">
                   <Field>
                     <Label htmlFor="tb-preset">Paper preset</Label>
@@ -755,7 +823,7 @@ export function TitleBlockGraphicDialog({
                               onChange={(e) =>
                                 setDraft((prev) => ({ ...prev, colors: { ...prev.colors, [key]: e.target.value.toUpperCase() } }))
                               }
-                              className="h-9 w-9 shrink-0 cursor-pointer rounded-(--mutiny-radius) border border-(--mutiny-border) bg-transparent p-0.5"
+                              className="h-9 w-9 shrink-0 cursor-pointer rounded-(--mutiny-radius) border border-(--mutiny-control-border) bg-transparent p-0.5"
                             />
                           )}
                         </div>

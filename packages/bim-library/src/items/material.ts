@@ -1,11 +1,14 @@
 import { z } from "zod";
 import {
+  CLEARANCE_FACES,
   MATERIAL_CUT_HATCHES,
   MATERIAL_PATTERNS,
   MATERIAL_RIPPLES,
   MATERIAL_SURFACE_HATCHES,
+  PAINT_FITS,
   REGISTRY_ID_MAX_LENGTH,
   REGISTRY_ID_PATTERN,
+  materialPaintSchema,
   type MaterialDef,
   type MaterialTextureMaps,
 } from "@permitzip/bim-kernel";
@@ -45,6 +48,9 @@ export const materialTextureMapsSchema = z
     tileHeightMm: z.number().finite().positive().optional(),
     rotationDeg: z.number().finite().optional(),
     normalScale: z.number().finite().min(0).max(4).optional(),
+    paint: materialPaintSchema.optional(),
+    fit: z.enum(PAINT_FITS).optional(),
+    faces: z.array(z.enum(CLEARANCE_FACES)).min(1).max(6).optional(),
   })
   .strict();
 
@@ -89,6 +95,8 @@ export const materialItemSchema = z
     shgc: z.number().finite().gt(0).max(1).optional(),
     /** Diffuse visible Light Reflectance Value (LRV) in [0, 1]. */
     reflectance: z.number().finite().min(0).max(1).optional(),
+    /** `true`: the colour is only how it looks, not a measured surface (`MaterialDef.displayColorOnly`). */
+    displayColorOnly: z.literal(true).optional(),
     /** Visible light transmittance (T_vis) in [0, 1]. */
     visibleTransmittance: z.number().finite().min(0).max(1).optional(),
     /** Optional physical PBR clearcoat layer strength in [0, 1]. */
@@ -132,6 +140,9 @@ function copyTextureMaps(t: NonNullable<MaterialItem["textures"]>): MaterialText
     ...(t.tileHeightMm !== undefined ? { tileHeightMm: t.tileHeightMm } : {}),
     ...(t.rotationDeg !== undefined ? { rotationDeg: t.rotationDeg } : {}),
     ...(t.normalScale !== undefined ? { normalScale: t.normalScale } : {}),
+    ...(t.paint !== undefined ? { paint: t.paint } : {}),
+    ...(t.fit !== undefined ? { fit: t.fit } : {}),
+    ...(t.faces !== undefined ? { faces: t.faces } : {}),
   };
 }
 
@@ -160,6 +171,7 @@ export function materialDefFromItem(item: MaterialItem): MaterialDef {
       : {}),
     ...(item.shgc !== undefined ? { shgc: item.shgc } : {}),
     ...(item.reflectance !== undefined ? { reflectance: item.reflectance } : {}),
+    ...(item.displayColorOnly === true ? { displayColorOnly: true as const } : {}),
     ...(item.visibleTransmittance !== undefined
       ? { visibleTransmittance: item.visibleTransmittance }
       : {}),

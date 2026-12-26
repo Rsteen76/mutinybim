@@ -37,6 +37,16 @@ export class ParameterHomes {
     }
   }
 
+  /** Keep the physical flag and the exported property in step after a type or operation changes. */
+  activeFlag(key: string, read: (key: string) => unknown): boolean {
+    if (read(key) !== true) return false;
+    const home = this.byKey.get(key);
+    const condition = home && "pset" in home ? home.trueWhen : undefined;
+    if (!condition) return true;
+    const controlling = read(condition.key);
+    return typeof controlling === "string" && condition.oneOf.includes(controlling.trim().toUpperCase());
+  }
+
   /** The home of the first key that has one. */
   find(keys: readonly string[]): ParameterIfc | null {
     for (const k of keys) {
@@ -161,7 +171,7 @@ export class PropertyBag {
   keep(set: IfcKeptSet): void {
     const into = set.kind === "properties" ? this.keptPsets : this.keptQtos;
     let m = into.get(set.name);
-    if (!m) into.set(set.name, (m = new Map()));
+    if (!m) into.set(set.name, (m = new Map<string, IfcKeptProperty>()));
     for (const p of set.properties) if (!m.has(p.name)) m.set(p.name, p);
   }
 
@@ -180,13 +190,13 @@ export class PropertyBag {
 
   private pset(name: string): Map<string, PropertyInput> {
     let m = this.psets.get(name);
-    if (!m) this.psets.set(name, (m = new Map()));
+    if (!m) this.psets.set(name, (m = new Map<string, PropertyInput>()));
     return m;
   }
 
   private qto(name: string): Map<string, PropertyInput & { readonly kind: "number" }> {
     let m = this.qtos.get(name);
-    if (!m) this.qtos.set(name, (m = new Map()));
+    if (!m) this.qtos.set(name, (m = new Map<string, PropertyInput & { readonly kind: "number" }>()));
     return m;
   }
 }
@@ -472,7 +482,7 @@ class KeptWriter {
 
   private enumeration(e: { readonly name: string; readonly choices: readonly IfcKeptScalar[] }, m: IfcKeptMeasure): StepValue {
     let written = KeptWriter.enumerations.get(this.g);
-    if (!written) KeptWriter.enumerations.set(this.g, (written = new Map()));
+    if (!written) KeptWriter.enumerations.set(this.g, (written = new Map<string, { readonly ref: StepRef; readonly key: string }>()));
     const key = JSON.stringify([e.choices, m.measure ?? null, m.unit ?? null]);
     const had = written.get(e.name);
     // An enumeration's name is unique in a file: one of the same name and other choices can't be written again.

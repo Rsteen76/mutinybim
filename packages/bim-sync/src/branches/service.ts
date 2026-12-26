@@ -19,7 +19,7 @@ import {
   type MergeResolution,
   type ModelState,
 } from "@permitzip/bim-kernel";
-import { commonAncestor, LineageError, lineageChain, lineageLookup, lineageModelId } from "@permitzip/bim-kernel/lineages";
+import { commonAncestor, LineageError, lineageChain, lineageLookup, lineageModelId, mergeTarget } from "@permitzip/bim-kernel/lineages";
 import { answerCoverage, COVERAGE_WORDS, CoverageRefusal } from "./coverage";
 import { BRANCH_EDIT_REQUIRED, type BranchClientMessage, type BranchServerMessage } from "./protocol";
 import { answerUndoHistory } from "./undo-history";
@@ -61,6 +61,12 @@ export interface BranchServiceOptions {
   ) => Promise<Omit<Extract<BranchServerMessage, { type: "branch_rebase_result" }>, "type" | "requestId">>;
   /** #1339: branch-to-branch merges (`branch_merge_into`) and forks from a named branch. Absent: not served (an older host). */
   readonly mergeInto?: BranchMergeIntoHost;
+  /**
+   * `rebase` moves a branch whose parent already merged onto the line the parent merged into
+   * (re-parent on merge), so `onto: "main"` is served for a branch whose parent line merged into Main.
+   * Absent: a branch started from another branch rebases onto that branch only.
+   */
+  readonly rebaseReparents?: boolean;
 }
 
 /** Round 8b words, no longer said by this service (a branch session makes a copy of itself, round 11); kept for callers that still read it. */
@@ -216,9 +222,8 @@ export class BranchService {
         if (!branch) throw new BranchRefusal(NOT_ON_A_BRANCH);
         if (!branchAcceptsEdits(branch.state)) throw new BranchRefusal(branchClosedMessage(branch.state));
         if (!who.canWrite && !who.lineage) throw new BranchRefusal(BRANCH_EDIT_REQUIRED);
-        if (who.lineage && isLineageStore(registry)) this.requireEditOn(await registry.rows(this.baseModelId), who.lineage, branch.branchId);
         if (!this.opts.rebase) throw new BranchRefusal("Rebasing from Main isn't available on this model server yet.");
-        if (msg.onto === "main" && (await this.withParent(branch)).parentBranchId !== undefined) throw new BranchRefusal(REBASE_ONTO_MAIN_NESTED);
+        await this.requireRebaseAccess(branch, who.lineage, msg.onto === "main");
         const resolutions: readonly MergeResolution[] | undefined = msg.resolutions?.map((r) => ({
           elementId: asElementId(r.elementId),
           ...(r.field !== undefined ? { field: r.field } : {}),
@@ -366,7 +371,13 @@ export class BranchService {
         const mainFrom = Math.max(0, mainTo - limit);
         const rawMain = mainTo > mainFrom ? await main.changesBetween(mainFrom, mainTo) : [];
         let hasOlder = mainFrom > 0 && rawMain.length === limit;
-        const mainCommits = rawMain.slice(-limit).map((cs) => summarizeChangeset(cs, HISTORY_MAIN_LINEAGE_ID));
+        // The requested lanes are a filter, never a grant. Resolve visibility
+        // once for both history lanes and the source fields on landing rows.
+        const permitted = who.lineage && isLineageStore(registry)
+          ? await this.readableBranches(registry, who.lineage, lanes !== undefined && this.servesMergeInto())
+          : undefined;
+        const sources = permitted && new Set(permitted.map(b => b.branchId));
+        const mainCommits = rawMain.slice(-limit).map((cs) => summarizeChangeset(cs, HISTORY_MAIN_LINEAGE_ID, sources));
         const branchCommits: Record<string, readonly HistoryCommitSummary[]> = {};
         if (includeBranches) {
           const readBranchOwn = async (branch: BranchRef, history: HistoryReader): Promise<readonly HistoryCommitSummary[]> => {
@@ -379,12 +390,10 @@ export class BranchService {
             return rawB
               .filter((cs) => Number(cs.revision) > branch.baseRevision)
               .slice(-limit)
-              .map((cs) => summarizeChangeset(cs, branch.branchId));
+              .map((cs) => summarizeChangeset(cs, branch.branchId, sources));
           };
           if (this.opts.historyOfBranch) {
-            const visible = who.lineage && isLineageStore(registry)
-              ? await this.readableBranches(registry, who.lineage, lanes !== undefined && this.servesMergeInto())
-              : await registry.list(this.baseModelId);
+            const visible = permitted ?? await registry.list(this.baseModelId);
             for (const b of visible) {
               if (lanes && !lanes.has(b.branchId)) continue;
               try {
@@ -432,6 +441,30 @@ export class BranchService {
       }
       return { ...ref, parentBranchId: parent.id };
     });
+  }
+
+  /** A directly shared child can be editable without reading the copy a rebase would bring in. */
+  private async requireRebaseAccess(branch: BranchRef, principal: PrincipalLineage | undefined, mainOnly: boolean): Promise<void> {
+    const registry = this.opts.registry;
+    if (!isLineageStore(registry)) {
+      if (mainOnly && branch.parentBranchId !== undefined) throw new BranchRefusal(REBASE_ONTO_MAIN_NESTED);
+      return;
+    }
+    const rows = await registry.rows(this.baseModelId);
+    const byId = new Map(rows.map(row => [row.lineage.id, row]));
+    const links = lineageChain(id => byId.get(id)?.lineage, branch.branchId);
+    const rights = principal?.rightsOf(links.map(({ lineage }) => byId.get(lineage.id)!));
+    if (rights && !rightsOn(rights, branch.branchId).has("edit")) throw new BranchRefusal(LINEAGE_RIGHTS_WORDS.noEdit);
+    const merged = new Set<string>();
+    if (this.opts.rebaseReparents) {
+      for (const { lineage } of links.slice(1)) {
+        if (lineage.parent === null || (await registry.get(lineageModelId(this.baseModelId, lineage)))?.state !== "merged") break;
+        merged.add(lineage.id);
+      }
+    }
+    const target = mergeTarget(links, lineage => merged.has(lineage.id));
+    if (!target || (rights && !rightsOn(rights, target.lineage.id).has("read"))) throw new BranchRefusal(LINEAGE_RIGHTS_WORDS.noRead);
+    if (mainOnly && target.lineage.parent !== null) throw new BranchRefusal(REBASE_ONTO_MAIN_NESTED);
   }
 
   private async withParent(ref: BranchRef): Promise<BranchRef> {
@@ -487,15 +520,13 @@ export class BranchService {
       throw new BranchRefusal(BRANCH_EDIT_REQUIRED);
     }
     const ancestor = commonAncestor(lineageLookup(rows.map((r) => r.lineage)), source.branchId, target.branchId);
-    const resolutions: readonly MergeResolution[] | undefined = msg.resolutions?.map((r) => ({
-      elementId: asElementId(r.elementId),
-      ...(r.field !== undefined ? { field: r.field } : {}),
-      choose: r.choose,
-      ...(r.value !== undefined ? { value: r.value } : {}),
-    }));
     const [sourceLine, targetLine] = await Promise.all([host.line(source.branchId), host.line(target.branchId)]);
-    const computed = await computeBranchMergeInto({ source, target, ancestorRevision: ancestor.revision, sourceLine, targetLine, ...(resolutions && resolutions.length > 0 ? { resolutions } : {}) });
+    const computed = await computeBranchMergeInto({ source, target, ancestorRevision: ancestor.revision, sourceLine, targetLine, ...(msg.resolutions && msg.resolutions.length > 0 ? { resolutions: msg.resolutions } : {}) });
+    if (!msg.preview && msg.expect && (msg.expect.sourceHead !== computed.sourceHead || msg.expect.targetHead !== computed.targetHead)) {
+      throw new BranchRefusal(MERGE_INTO_STALE);
+    }
     const { plan } = computed;
+    if (plan.groupedKeepRefusal) throw new BranchRefusal(plan.groupedKeepRefusal);
     const where = `"${source.name}" into "${target.name}"`;
     const counts = `${plan.creates.length} new, ${plan.edits.length} changed, ${plan.deletes.length} removed`;
     const answer = {
@@ -527,7 +558,6 @@ export class BranchService {
     if (msg.preview) {
       return { ...answer, status: "preview", message: `Merge ${where} would land one revision on "${target.name}": ${counts}.${msg.closeSource ? ` This would also close "${source.name}" and keep its history.` : ""} Nothing is saved until a person approves it.${resolved}` };
     }
-    if (msg.expect && (msg.expect.sourceHead !== computed.sourceHead || msg.expect.targetHead !== computed.targetHead)) throw new BranchRefusal(MERGE_INTO_STALE);
     const actor = { id: who.actorId, name: who.actorId, kind: who.actorId.startsWith("agent:") ? ("agent" as const) : ("human" as const) };
     const label = `Merge "${source.name}" into "${target.name}"${msg.summary ? `: ${msg.summary}` : ""}`.slice(0, 160);
     const landed = await host.land({ target, source, actor, plan, sourceRevision: computed.sourceHead, targetHead: computed.targetHead, label });
