@@ -3,6 +3,7 @@ import { stairArrivalDependencies } from "./stair-reads";
 import { z } from "zod";
 import { scriptPullRequestSchema, type ScriptPullRequest } from "./pull-requests";
 import { sliceBranchQuestionsSchema, type SliceBranchQuestions } from "./branch-questions";
+import { sliceBranchWorkSchema, type SliceBranchWork } from "./branch-work";
 import { builtinCalcRegistry, type CalcInfo } from "@permitzip/bim-calc";
 import {
   isProjectAssetRecord,
@@ -169,6 +170,8 @@ export interface ModelSlice {
   readonly pullRequests?: readonly ScriptPullRequest[];
   /** `reads.branchQuestions`, as far as the caller may read. Absent on a host without branches or without this read. */
   readonly branchQuestions?: SliceBranchQuestions;
+  /** `reads.branchWork`, as far as the caller may read. Absent on a model server that keeps no work notes. */
+  readonly branchWork?: SliceBranchWork;
   /**
    * Optional revision used to seed deterministic `ctx.id(...)` / `ctx.random()` values.
    * When rebasing a previewed script onto a newer disjoint HEAD, passing the preview's
@@ -219,6 +222,8 @@ export interface SliceModelOptions {
   readonly pullRequests?: readonly ScriptPullRequest[];
   /** `reads.branchQuestions`: the elements its questions are pinned to that this model has join the slice, so a reply can be pinned to them. */
   readonly branchQuestions?: SliceBranchQuestions;
+  /** `reads.branchWork`: who says they are working on what. */
+  readonly branchWork?: SliceBranchWork;
   /** Optional revision used to seed deterministic IDs during disjoint HEAD rebase. */
   readonly seedRevision?: number;
   /** Linked architectural/IFC surface sources to expose via `ctx.model.linked*` and `ctx.model.snapToLinkedWall`. */
@@ -380,6 +385,7 @@ export const modelSliceSchema = z.object({
   branches: z.array(sliceBranchInfoSchema).max(500).optional(),
   pullRequests: z.array(scriptPullRequestSchema).optional(),
   branchQuestions: sliceBranchQuestionsSchema.optional(),
+  branchWork: sliceBranchWorkSchema.optional(),
   seedRevision: z.number().int().min(0).optional(),
   moveLinkInventoryComplete: z.literal(true).optional(),
   linkedSources: z.array(linkedSurfaceSourceSchema).max(32).optional(),
@@ -907,6 +913,7 @@ function sliceNow(
     ...(options.branch !== undefined ? { branch: options.branch } : {}),
     ...(options.pullRequests !== undefined ? { pullRequests: options.pullRequests } : {}),
     ...(options.branchQuestions !== undefined ? { branchQuestions: options.branchQuestions } : {}),
+    ...(options.branchWork !== undefined ? { branchWork: options.branchWork } : {}),
     ...(options.branches !== undefined ? { branches: [...options.branches] } : {}),
     ...(options.seedRevision !== undefined ? { seedRevision: options.seedRevision } : {}),
     ...(options.moveLinkInventoryComplete ? { moveLinkInventoryComplete: true as const } : {}),

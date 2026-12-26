@@ -100,6 +100,8 @@ export const scriptReadsSchema = z
      * newest open branches, or the branches to read by id or name ("main" for Main).
      */
     branchQuestions: z.union([z.literal(true), z.array(text(80)).min(1).max(20)]).optional(),
+    /** Who says they are working on what, on every branch the caller can open (`branches.work`). */
+    branchWork: z.literal(true).optional(),
     /** Vertical mesh samples at explicit world XY points in mm. The host samples before the script runs. */
     linkedPoints: z.array(z.object({ xMm: z.number().finite(), yMm: z.number().finite() }).strict()).min(1).max(32).optional(),
     /**

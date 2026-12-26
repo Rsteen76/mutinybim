@@ -1,4 +1,5 @@
 export * from "./types";
+export * from "./work-notes";
 export * from "./fork";
 export * from "./state-at";
 export * from "./saved-wall-comparison";

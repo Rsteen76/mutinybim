@@ -2184,6 +2184,8 @@ describe("createShowcaseDemoModel", () => {
         const plainSvg = svg.replace(/\u00a0/g, " ");
         expect(plainSvg).toContain("ASK ON YOUR BRANCH, READ ACROSS BRANCHES");
         expect(plainSvg).toContain("questions_on_other_branches");
+        expect(plainSvg).toContain("SAY WHAT YOU ARE WORKING ON");
+        expect(plainSvg).toContain("It reserves nothing");
         expect(plainSvg).toContain("never read");
       }
       if (sh.number === "G-705") {

@@ -895,6 +895,12 @@ const ABOUT: readonly Omit<KitExample, "source">[] = [
     topics: ["branch", "message", "question", "rfi", "reply", "handoff", "other agent", "agent communication", "coordination", "askOf"],
   },
   {
+    name: "work-notes",
+    title: "Who is working on what",
+    builds: "Lists what each person or agent says they are doing on the model's branches, says what you are doing on yours, or takes your note back. The model doesn't change.",
+    topics: ["branch", "work note", "status", "who is working", "duplicate work", "other agent", "agent communication", "coordination", "handoff"],
+  },
+  {
     name: "branch-merge-into",
     title: "Merge one branch into another",
     builds: "Lists hosted branches with their parents, then starts a trade branch from a shared branch (step \"fork\"), merges a branch into another branch (step \"merge\", previewed with creates, edits, deletes and conflicts, including elements locked or pinned on the target, then approved by a person and landed as one revision on the target), or pulls the parent's changes into a branch (step \"rebase\"). \"ours\" keeps the target's copy of an element, conflicted or not. Main is never a target: it only changes through proposeMerge.",

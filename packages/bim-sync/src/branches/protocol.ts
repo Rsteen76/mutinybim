@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { mergeResolutionInputSchema, mergeIntoResolutionsInputSchema, mergeResolutionsInputSchema } from "@permitzip/bim-kernel";
-import type { BimElement, BranchApprovals, BranchBase, BranchRef, Changeset, HistoryCommitSummary, MergeConflict, MergeResolutionOutcome, SavedVersion } from "@permitzip/bim-kernel";
+import { mergeResolutionInputSchema, mergeIntoResolutionsInputSchema, mergeResolutionsInputSchema, workNoteProblem, WORK_NOTE_CHARS } from "@permitzip/bim-kernel";
+import type { Actor, BimElement, BranchApprovals, BranchBase, BranchRef, Changeset, HistoryCommitSummary, MergeConflict, MergeResolutionOutcome, SavedVersion } from "@permitzip/bim-kernel";
 import { coverageCheckSchema, type CoverageResult } from "./coverage";
 import { STATE_AT_MAX_IDS, UNDO_HISTORY_MAX_CHANGESETS } from "./limits";
 
@@ -43,6 +43,26 @@ export const BRANCHES_STATE_BROADCAST_FEATURE = "branches:state_broadcast";
  * older server's branches (no parent) read as children of Main.
  */
 export const BRANCHES_MERGE_INTO_FEATURE = "branches:merge_into";
+
+/**
+ * The server keeps work notes: what each author says they are doing on each
+ * line, read from any of them. Advertised only by a server whose branch
+ * registry stores them.
+ */
+export const BRANCHES_WORK_NOTES_FEATURE = "branches:work_notes";
+
+/** A work note as a reader gets it. Its author is what the server verified, never what a client claims. */
+export interface WorkNoteWire {
+  readonly line: { readonly id: string; readonly name: string };
+  readonly name: string;
+  readonly kind: Actor["kind"];
+  /** The person an agent acts for, or the person who wrote it, when the host knows their name. */
+  readonly person?: string;
+  readonly doing: string;
+  readonly at: string;
+  /** Written by the reader, or by an agent of theirs. */
+  readonly yours: boolean;
+}
 
 /** The branch this session is on changed state; the page updates in place (no reconnect). */
 export interface BranchStateMessage {
@@ -144,6 +164,14 @@ export const branchClientMessageSchemas = [
   }),
   /** Main's records and connections at this branch's start, for these ids (`branches:discard_changes`). */
   z.object({ type: z.literal("branch_base"), requestId, ids: z.array(z.string().min(1).max(200)).min(1).max(500) }),
+  /** Say what the author is doing on this session's line (`branches:work_notes`). It replaces their last note there; null takes it back. */
+  z.object({
+    type: z.literal("work_note_set"),
+    requestId,
+    doing: z.string().trim().max(WORK_NOTE_CHARS).refine((text) => workNoteProblem(text) === null, "one line of plain text").nullable(),
+  }),
+  /** Every current note on the lines the caller can read. */
+  z.object({ type: z.literal("work_note_list"), requestId }),
   /** Round 9: who covers a change, read by the server from its own history (`history:coverage_read`). */
   coverageCheckSchema,
 ] as const;
@@ -232,6 +260,8 @@ export type BranchServerMessage =
       readonly mainCommits: readonly HistoryCommitSummary[];
       readonly branchCommits: Readonly<Record<string, readonly HistoryCommitSummary[]>>;
     }
+  /** The answer to `work_note_set` and `work_note_list`: newest first. */
+  | { readonly type: "work_notes"; readonly requestId: string; readonly notes: readonly WorkNoteWire[] }
   | CoverageResult
   /** Not done, in words a person can act on. */
   | { readonly type: "request_refused"; readonly requestId: string; readonly reason: string };
@@ -249,6 +279,7 @@ export const BRANCH_SERVER_TYPES: readonly BranchServerMessage["type"][] = [
   "undo_history_result",
   "branch_base_result",
   "history_log_result",
+  "work_notes",
   "coverage_result",
   "request_refused",
 ];

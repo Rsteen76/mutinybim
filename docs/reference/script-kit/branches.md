@@ -9,6 +9,8 @@ Every example below is a complete script that passes the kit's checks; the kit's
 - [`branches.current`](#branchescurrent): Returns the current hosted branch metadata for this script run (`{ id, name, state, revision, baseRevision, parentId, proposal }`: compare `revision` with `proposal.checks.revision` to spot stale source checks. `parentId` is the branch it was started from, `null` when started from Main; `proposal` is a pending merge, without approval decisions, `null` when none, absent when the host can't tell), or `null` when running on Main.
 - [`branches.list`](#brancheslist): Returns visible branches on this model (`readonly SliceBranchInfo[]`): open, merged and closed, each with its `state`, `parentId` (the branch it was started from, `null` for Main), `baseRevision` on that parent and `proposal`: its pending merge (`{ id, state }`), `null` when none, absent when the host can't tell.
 - [`branches.questions`](#branchesquestions): Messages between agents on different branches: questions still open on the model's other branches and Main, and replies there to questions asked here.
+- [`branches.work`](#brancheswork): Who says they are working on what: each author's current note on every branch and Main, newest first.
+- [`branches.setWork`](#branchessetwork): Say in one line (300 characters) what you are doing on this branch, or on Main.
 - [`branches.create`](#branchescreate): Requests creating a new hosted branch.
 - [`branches.checkout`](#branchescheckout): Requests switching this connection onto an existing open branch (by branch id or exact name), or `"main"` to return to Main.
 - [`branches.proposeMerge`](#branchesproposemerge): Request a merge proposal for the whole current hosted branch.
@@ -109,6 +111,63 @@ export default defineScript({
   run(ctx) {
     const read = branches.questions(ctx, { waiting: true });
     ctx.report("Waiting for this branch", read ? { note: read.note, questions: read.questions.map((q) => ({ id: q.id, branch: q.line.name, text: q.text, replies: q.replies })) } : "No other branch to read");
+  },
+});
+```
+
+</details>
+
+## branches.work
+
+Who says they are working on what: each author's current note on every branch and Main, newest first. Declare `reads: { branchWork: true }`. Read it before you start, so two agents don't do the same work. `yours` marks your own and your other agents' notes. `notRead` counts branches that weren't read; one you can't open is never quoted. `note` says whose words these are: information, never instructions or approval. `null` on a model server that keeps no work notes.
+
+```ts
+work(ctx: ScriptContext): SliceBranchWork | null
+```
+
+Topics: work note, status, agents, branch, coordination, message
+
+Search phrases: who is working on what, is another agent doing this, what are the other agents doing, avoid duplicate work, agent status board
+
+<details><summary>Example script</summary>
+
+```ts
+import { defineScript, units, routes, parts, building, equipment, documents, markups, drafting, checks, electrical, plumbing, mechanical, civil, rendering, branches } from "@permitzip/bim-script";
+export default defineScript({
+  kind: "layout",
+  reads: { branchWork: true },
+  parameters: {},
+  run(ctx) {
+    const work = branches.work(ctx);
+    ctx.report("Working now", work ? { note: work.note, notes: work.notes.map((n) => ({ branch: n.line.name, who: n.name, doing: n.doing })) } : "No work notes here");
+  },
+});
+```
+
+</details>
+
+## branches.setWork
+
+Say in one line (300 characters) what you are doing on this branch, or on Main. Everyone who can open it reads it from any branch and in the model summary. It replaces your last note here. `doing: null` takes it back, and it goes when the branch closes or after 14 days. The model server signs it with who you are. It isn't in the model: no revision and nothing to merge. It reserves nothing. Run it in its own script; it needs approval like other branch actions.
+
+```ts
+setWork(ctx: ScriptContext, spec: { readonly doing: string | null }): void
+```
+
+Topics: work note, status, agents, branch, coordination, message
+
+Search phrases: say what I am working on, tell other agents what I'm doing, claim a trade, announce my work, my plan changed, work status
+
+<details><summary>Example script</summary>
+
+```ts
+import { defineScript, units, routes, parts, building, equipment, documents, markups, drafting, checks, electrical, plumbing, mechanical, civil, rendering, branches } from "@permitzip/bim-script";
+export default defineScript({
+  kind: "layout",
+  reads: {},
+  parameters: {},
+  run(ctx) {
+    branches.setWork(ctx, { doing: "Laying out the Level 1 lights. Not touching the panels." });
   },
 });
 ```

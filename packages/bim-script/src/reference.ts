@@ -2508,6 +2508,8 @@ export interface LineQuestion {
   replies: readonly { who: string; did: string; to?: string; reason?: string; text?: string; at: string; line: BranchLine }[]; earlierReplies?: number;
 }
 export interface SliceBranchQuestions { note: string; questions: readonly LineQuestion[]; total: number; waiting: number; branchesRead: readonly BranchLine[]; notRead?: { count: number; names: readonly string[] } }
+export interface BranchWorkNote { line: BranchLine; name: string; kind: "human" | "agent"; person?: string; doing: string; at: string; yours: boolean }
+export interface SliceBranchWork { note: string; notes: readonly BranchWorkNote[]; notRead?: number }
 export interface ScriptPullAnchor { kind: "element" | "sheet" | "view" | "revision"; id: string; revision: number }
 export interface ScriptPullPerson { id: string; name: string }
 export interface ScriptPullCommentView { reactions?: { kind: "thumbs_up" | "heart" | "celebrate" | "eyes"; person: ScriptPullPerson }[]; purpose?: "request_review" | "finding"; recipients?: ScriptPullPerson[]; id: string; author: ScriptPullPerson; agent?: ScriptPullPerson; body: string; createdAt: string }
@@ -4069,7 +4071,7 @@ export interface LinkedRef { readonly modelId: string; readonly globalId: string
 export interface Finding { readonly id: string; readonly rule: string; readonly subject?: string; readonly fix?: { readonly tool: string; readonly hint: string }; readonly severity: string; readonly elementIds: readonly string[]; readonly linked?: readonly LinkedRef[]; readonly severityFrom?: "error" | "warning" | "info"; readonly setBy?: readonly ("firm" | "project" | "session")[]; readonly at: { readonly level: string; readonly x_ft: number; readonly y_ft: number; readonly z_ft: number; readonly hasPoint?: boolean }; readonly message: string }
 export interface BimElement { readonly id: string; readonly kind: string; readonly [field: string]: unknown }
 export interface Level extends BimElement { readonly kind: "level"; readonly name: string; readonly elevationMm: number; readonly buildingStory?: boolean }
-export interface ScriptReads { all?: boolean; levels?: boolean; kinds?: string[]; ids?: string[] | "selection"; partTypes?: string[]; fields?: string[]; rows?: string[]; calc?: string[]; footprint?: boolean; linked?: boolean; linkedRevisions?: string[]; pullRequests?: true | string; branchQuestions?: true | string[]; linkedPoints?: { xMm: number; yMm: number }[]; undo?: number | true }
+export interface ScriptReads { all?: boolean; levels?: boolean; kinds?: string[]; ids?: string[] | "selection"; partTypes?: string[]; fields?: string[]; rows?: string[]; calc?: string[]; footprint?: boolean; linked?: boolean; linkedRevisions?: string[]; pullRequests?: true | string; branchQuestions?: true | string[]; branchWork?: true; linkedPoints?: { xMm: number; yMm: number }[]; undo?: number | true }
 export interface LinkedPointSample {
   xMm: number; yMm: number;
   status: "hit" | "ambiguous" | "no_hit" | "partial" | "unavailable";

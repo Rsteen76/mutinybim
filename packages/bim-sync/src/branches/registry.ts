@@ -2,10 +2,12 @@ import {
   branchModelId,
   readBranchState,
   UNSIGNED_PROVIDER_ID,
+  workNoteSchema,
   type BranchRef,
   type BranchState,
   type ModelSettings,
   type SavedVersion,
+  type WorkNote,
 } from "@permitzip/bim-kernel";
 import {
   lineageModelId,
@@ -38,6 +40,10 @@ export interface BranchRegistry {
   /** Name a version; its history is kept until the version is deleted. */
   saveVersion(input: { readonly modelId: string; readonly revision: number; readonly name: string; readonly savedBy: string }): Promise<SavedVersion>;
   deleteVersion(modelId: string, versionId: string): Promise<void>;
+  /** What each author last said they are doing, on every line of a base model. Absent with `changeWorkNotes`: this host keeps no work notes. */
+  workNotes?(baseModelId: string): Promise<readonly WorkNote[]>;
+  /** Replaces a model's notes with what `change` makes of the ones kept now, in one step. */
+  changeWorkNotes?(baseModelId: string, change: (notes: readonly WorkNote[]) => readonly WorkNote[]): Promise<void>;
 }
 
 /** A request the registry refused, in words a person can act on. */
@@ -92,6 +98,14 @@ export function lineageRowOf(ref: BranchRef, meta: StoredLineageMeta | undefined
   };
 }
 
+/** Saved notes, without rows this release can't read: a note is worth less than opening the model it is about. */
+function readWorkNotes(baseModelId: string, rows: unknown): readonly WorkNote[] {
+  const read = Array.isArray(rows) ? rows.map((row) => workNoteSchema.safeParse(row)) : [];
+  const notes = read.flatMap((r) => (r.success ? [r.data] : []));
+  if (!Array.isArray(rows) || notes.length < read.length) console.error("[bim-sync] some saved work notes can't be read and were left out", { modelId: baseModelId });
+  return notes;
+}
+
 /** Everything an in-memory registry holds, as plain data (JSON-safe). */
 export interface InMemoryRegistrySnapshot {
   readonly branches: readonly BranchRef[];
@@ -99,6 +113,8 @@ export interface InMemoryRegistrySnapshot {
   readonly pinnedOn: Readonly<Record<string, string>>;
   readonly saved: Readonly<Record<string, readonly SavedVersion[]>>;
   readonly pins: Readonly<Record<string, Readonly<Record<string, number>>>>;
+  /** Work notes by base model. Absent when there are none, and in files saved before them. */
+  readonly work?: Readonly<Record<string, readonly WorkNote[]>>;
 }
 
 /** Reference registry: in memory; a host that wants it after a restart saves `snapshot()` and passes it back to the constructor. */
@@ -112,6 +128,7 @@ export class InMemoryBranchRegistry implements BranchRegistry, LineageStore, Chi
   private readonly saved = new Map<string, SavedVersion[]>();
   /** Revisions whose history is kept, per model: by branch or by saved version. */
   private readonly pins = new Map<string, Map<string, number>>();
+  private readonly work = new Map<string, readonly WorkNote[]>();
   private readonly listeners = new Set<(ref: BranchRef) => void>();
   private readonly storedListeners = new Set<() => void>();
 
@@ -125,6 +142,7 @@ export class InMemoryBranchRegistry implements BranchRegistry, LineageStore, Chi
     for (const [id, on] of Object.entries(restored.pinnedOn)) this.pinnedOn.set(id, on);
     for (const [id, list] of Object.entries(restored.saved)) this.saved.set(id, [...list]);
     for (const [id, pins] of Object.entries(restored.pins)) this.pins.set(id, new Map(Object.entries(pins)));
+    for (const [id, rows] of Object.entries(restored.work ?? {})) this.work.set(id, readWorkNotes(id, rows));
   }
 
   snapshot(): InMemoryRegistrySnapshot {
@@ -134,6 +152,7 @@ export class InMemoryBranchRegistry implements BranchRegistry, LineageStore, Chi
       pinnedOn: Object.fromEntries(this.pinnedOn),
       saved: Object.fromEntries(this.saved),
       pins: Object.fromEntries([...this.pins].map(([id, map]) => [id, Object.fromEntries(map)])),
+      ...(this.work.size > 0 ? { work: Object.fromEntries(this.work) } : {}),
     };
   }
 
@@ -332,6 +351,17 @@ export class InMemoryBranchRegistry implements BranchRegistry, LineageStore, Chi
     if (!list.some((v) => v.versionId === versionId)) throw new BranchRefusal("That version was already deleted.");
     this.saved.set(modelId, list.filter((v) => v.versionId !== versionId));
     this.pins.get(modelId)?.delete(`version:${versionId}`);
+    this.stored();
+  }
+
+  async workNotes(baseModelId: string): Promise<readonly WorkNote[]> {
+    return this.work.get(baseModelId) ?? [];
+  }
+
+  async changeWorkNotes(baseModelId: string, change: (notes: readonly WorkNote[]) => readonly WorkNote[]): Promise<void> {
+    const next = change(this.work.get(baseModelId) ?? []);
+    if (next.length > 0) this.work.set(baseModelId, next);
+    else this.work.delete(baseModelId);
     this.stored();
   }
 

@@ -12,8 +12,14 @@ import {
   branchModelId,
   forkSteps,
   mergeIntoPlanHasWrites,
+  currentWorkNotes,
+  MAIN_LINE_ID,
   parseBranchModelId,
+  saidWorkNote,
   summarizeChangeset,
+  withoutWorkNote,
+  workNoteProblem,
+  type Actor,
   type BranchApprovals,
   type BranchBase,
   type BranchRef,
@@ -23,7 +29,9 @@ import {
 } from "@permitzip/bim-kernel";
 import { commonAncestor, LineageError, lineageChain, lineageLookup, lineageModelId, mergeTarget } from "@permitzip/bim-kernel/lineages";
 import { answerCoverage, COVERAGE_WORDS, CoverageRefusal } from "./coverage";
-import { BRANCH_EDIT_REQUIRED, type BranchClientMessage, type BranchServerMessage } from "./protocol";
+import { agentOnBehalfOf } from "../agent-principal";
+import { Budget } from "../budget";
+import { BRANCH_EDIT_REQUIRED, type BranchClientMessage, type BranchServerMessage, type WorkNoteWire } from "./protocol";
 import { answerUndoHistory } from "./undo-history";
 import { idsChangedBetween, idsChangedMainVsBranch, type HistoryReader } from "./history";
 import { BranchRefusal, type BranchRegistry } from "./registry";
@@ -38,6 +46,10 @@ import type { LineageStore } from "../lineages/service";
 export interface BranchCaller {
   readonly actorId: string;
   readonly canWrite: boolean;
+  /** The author the hub verified for this connection. Absent or null: nobody it can name, who can't sign a work note. */
+  readonly actor?: Actor | null;
+  /** The person's name from the host's own account record. */
+  readonly displayName?: string;
   /** Round 11 (W11): the caller's rights per copy; with it, lists show only copies they can read and closing a copy needs edit on it. */
   readonly lineage?: PrincipalLineage;
   /** Current access for a second write after landing, or null if the caller has gone away. */
@@ -105,6 +117,13 @@ export function stateAtReadsThisCopy(model: "main" | { readonly branchId: string
   return current !== null && model.branchId === current.branchId;
 }
 
+const WORK_NOTES_UNAVAILABLE = "Work notes aren't available on this model server yet.";
+
+/** The id of a model's first line, Main, among its copies. */
+function firstLine(rows: readonly LineageRow[]): string {
+  return rows.find((row) => row.lineage.parent === null)?.lineage.id ?? MAIN_LINE_ID;
+}
+
 function isLineageStore(registry: BranchRegistry): registry is BranchRegistry & LineageStore {
   return typeof Reflect.get(registry, "rows") === "function" && typeof Reflect.get(registry, "createCopy") === "function";
 }
@@ -116,6 +135,8 @@ function isLineageStore(registry: BranchRegistry): registry is BranchRegistry & 
  */
 export class BranchService {
   private branch: BranchRef | null;
+  /** How often each person says something here. */
+  private readonly noteBudgets = new Map<string, Budget>();
   readonly baseModelId: string;
 
   constructor(private readonly opts: BranchServiceOptions) {
@@ -131,6 +152,11 @@ export class BranchService {
   /** This service answers `coverage_check` (its host gave it the model's head). */
   servesCoverage(): boolean {
     return this.opts.head !== undefined;
+  }
+
+  /** This service keeps work notes (its registry stores them). */
+  servesWorkNotes(): boolean {
+    return this.opts.registry.workNotes !== undefined && this.opts.registry.changeWorkNotes !== undefined;
   }
 
   /** The branch this hub serves (null on Main). */
@@ -290,6 +316,11 @@ export class BranchService {
       }
       case "undo_history":
         return answerUndoHistory(requestId, msg.revision, this.opts.history, this.branch, visibleRevision, msg.recent === true);
+      case "work_note_set":
+        await this.setWorkNote(msg.doing, who);
+        return { type: "work_notes", requestId, notes: await this.workNotes(who) };
+      case "work_note_list":
+        return { type: "work_notes", requestId, notes: await this.workNotes(who) };
       case "changed_between": {
         // Symmetric branch/model endpoint comparison (supports `Main <-> Branch`, `Branch A <-> Branch B`, or `revA <-> revB`).
         if (typeof msg.to === "object" && msg.to !== null) {
@@ -437,6 +468,54 @@ export class BranchService {
         return answerCoverage(msg, { history: this.opts.history, main: this.opts.main ?? null, branch: this.branch, head });
       }
     }
+  }
+
+  private async setWorkNote(doing: string | null, who: BranchCaller): Promise<void> {
+    const { registry } = this.opts;
+    if (!registry.changeWorkNotes) throw new BranchRefusal(WORK_NOTES_UNAVAILABLE);
+    if (!who.actor) throw new BranchRefusal("The model server can't tell who you are, so it can't sign a work note for you.");
+    if (this.branch && !branchAcceptsEdits(this.branch.state)) throw new BranchRefusal(branchClosedMessage(this.branch.state));
+    if (who.lineage && isLineageStore(registry)) {
+      const rows = await registry.rows(this.baseModelId);
+      this.requireEditOn(rows, who.lineage, this.branch?.branchId ?? firstLine(rows));
+    } else if (!who.canWrite) throw new BranchRefusal("You can view this model but not say what you are working on here. Ask a project admin for model editing access.");
+    const problem = doing === null ? null : workNoteProblem(doing);
+    if (problem) throw new BranchRefusal(problem);
+    const now = Date.now();
+    const { kind, name } = who.actor;
+    const person = agentOnBehalfOf(who.actor.id) ?? who.actor.id;
+    let spent = this.noteBudgets.get(person);
+    if (!spent) this.noteBudgets.set(person, spent = new Budget(10, 0.1, now));
+    if (!spent.take(now)) throw new BranchRefusal("That's a lot of work notes. Wait a moment, then say it again.");
+    const author = { line: this.branch?.branchId ?? MAIN_LINE_ID, person, kind, name };
+    const personName = who.displayName ?? (kind === "human" ? name : undefined);
+    await registry.changeWorkNotes(this.baseModelId, (notes) => doing === null
+      ? withoutWorkNote(notes, author)
+      : saidWorkNote(notes, { ...author, ...(personName ? { personName } : {}), doing: doing.trim(), at: new Date(now).toISOString() }, now));
+  }
+
+  /** The current notes on every open line this caller can read, newest first. */
+  private async workNotes(who: BranchCaller): Promise<readonly WorkNoteWire[]> {
+    const { registry } = this.opts;
+    if (!registry.workNotes) throw new BranchRefusal(WORK_NOTES_UNAVAILABLE);
+    const notes = currentWorkNotes(await registry.workNotes(this.baseModelId), Date.now());
+    if (notes.length === 0) return [];
+    const lines = new Map<string, string>();
+    if (who.lineage && isLineageStore(registry)) {
+      const main = (await registry.rows(this.baseModelId)).filter((row) => row.lineage.parent === null).slice(0, 1);
+      if (main[0] && rightsOn(who.lineage.rightsOf(main), main[0].lineage.id).has("read")) lines.set(MAIN_LINE_ID, "Main");
+      for (const b of await this.readableBranches(registry, who.lineage, true)) if (branchAcceptsEdits(b.state)) lines.set(b.branchId, b.name);
+    } else {
+      lines.set(MAIN_LINE_ID, "Main");
+      for (const b of await registry.list(this.baseModelId)) if (branchAcceptsEdits(b.state)) lines.set(b.branchId, b.name);
+    }
+    const reader = who.actor ? agentOnBehalfOf(who.actor.id) ?? who.actor.id : null;
+    return notes
+      .flatMap((n) => {
+        const line = lines.get(n.line);
+        return line === undefined ? [] : [{ line: { id: n.line, name: line }, name: n.name, kind: n.kind, ...(n.personName ? { person: n.personName } : {}), doing: n.doing, at: n.at, yours: n.person === reader }];
+      })
+      .sort((a, b) => b.at.localeCompare(a.at));
   }
 
   /** Each branch with the branch it was forked from (#1339); a branch forked from Main (or on a registry without copy rows) has none. */

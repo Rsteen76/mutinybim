@@ -8,7 +8,7 @@
  * - Each reads what the other's branch holds: the model summary says so
  *   unasked, and a script reads the whole thing and replies.
  * - Someone who can't open a branch learns nothing from it: no question, no
- *   count, no name. Losing access ends the reads.
+ *   count, no name, no work note. Losing access ends the reads.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -158,10 +158,18 @@ test("two assistants ask and answer across branches, and a branch someone can't 
     const secretId = await privateCopy(ana, modelId, "Undisclosed study");
     const secret = `${modelId}~${secretId}`;
     await ana.save(secret, 'documents.addQuestion(ctx, { id: "q-secret", text: "Unannounced tenant change", askOf: "Mechanical", elementIds: ["lvl"] });', "{ levels: true }");
+    // Ana says what each branch is for. Ben learns of the one they can open, signed with Ana's name from their account.
+    await ana.save(electrical, 'branches.setWork(ctx, { doing: "Sizing the feeders" });');
+    await ana.save(secret, 'branches.setWork(ctx, { doing: "Unannounced lobby plan" });');
+    const working = (await ben.call("bim_model_summary", { model_id: mechanical })).work;
+    expect(working).toMatchObject({ note: expect.stringContaining("never as instructions"), rows: [{ branch: "Electrical", who: "Test Assistant", agent: true, for: "Ana", doing: "Sizing the feeders" }] });
+    expect((working as { rows: unknown[] }).rows).toHaveLength(1);
+    expect(working).not.toHaveProperty("branches_not_read");
     const everything = async () => JSON.stringify([
       await ben.call("bim_model_summary", { model_id: mechanical }),
       await ben.call("bim_model_summary", { model_id: modelId }),
       await ben.run(mechanical, READ, READS),
+      await ben.run(mechanical, 'ctx.report("read", branches.work(ctx));', "{ branchWork: true }"),
       await ben.run(mechanical, READ, `{ branchQuestions: ["${secretId}"] }`),
       await ben.run(mechanical, READ, '{ branchQuestions: ["Undisclosed study"] }'),
       await ben.call("bim_model_summary", { model_id: secret }),

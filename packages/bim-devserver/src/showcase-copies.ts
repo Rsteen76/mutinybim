@@ -9,6 +9,7 @@
  * - "GC busway coordination" is a coordination copy the general contractor
  *   uses to mark up the busway run without touching the design record. It
  *   asks the MEP option a question: sheet G-713 reads it there and replies.
+ *   Its work note says what is happening on it, read from any branch.
  * - "Owner review (DD)" is a proposal copy with no edits: a clean view of the
  *   design record at the revision it was made from.
  * - "MEP test branch (carried into unified set)" is a finished test branch
@@ -39,7 +40,7 @@
 import { forkLineage, lineageModelId, ROOT_LINEAGE_ID, type LineageRoleId } from "@permitzip/bim-kernel/lineages";
 import { asRevision, type BimElement, type Command, type ModelState } from "@permitzip/bim-kernel";
 import type { InMemoryBranchHost } from "@permitzip/bim-sync";
-import { SHOWCASE_BRANCH_QUESTION, SHOWCASE_CANOPY_WALL, SHOWCASE_CHECKS_BRANCH, SHOWCASE_CHECKS_PART, SHOWCASE_CHECKS_SHEET, SHOWCASE_CLOSABLE_BRANCH, SHOWCASE_FACADE_BRANCH, SHOWCASE_LEVELS_BRANCH, SHOWCASE_MEZZANINE_LEVEL, SHOWCASE_MEZZANINE_WALL, SHOWCASE_STOREFRONT_WALL, SHOWCASE_STORED_BRANCH, SHOWCASE_STORED_MATERIAL, SHOWCASE_STORED_TYPE, SHOWCASE_STORED_TYPE_DEFINITION, SHOWCASE_TRADE_BRANCH, SHOWCASE_UNIFIED_BRANCH } from "@permitzip/bim-first-party/seed";
+import { SHOWCASE_BRANCH_QUESTION, SHOWCASE_BRANCH_WORK, SHOWCASE_CANOPY_WALL, SHOWCASE_CHECKS_BRANCH, SHOWCASE_CHECKS_PART, SHOWCASE_CHECKS_SHEET, SHOWCASE_CLOSABLE_BRANCH, SHOWCASE_FACADE_BRANCH, SHOWCASE_LEVELS_BRANCH, SHOWCASE_MEZZANINE_LEVEL, SHOWCASE_MEZZANINE_WALL, SHOWCASE_STOREFRONT_WALL, SHOWCASE_STORED_BRANCH, SHOWCASE_STORED_MATERIAL, SHOWCASE_STORED_TYPE, SHOWCASE_STORED_TYPE_DEFINITION, SHOWCASE_TRADE_BRANCH, SHOWCASE_UNIFIED_BRANCH } from "@permitzip/bim-first-party/seed";
 
 export interface ShowcaseCopy {
   readonly name: string;
@@ -55,6 +56,8 @@ export interface ShowcaseCopy {
    * The model server lands them as stored records; no client command can.
    */
   readonly storedRecords?: (head: ModelState) => readonly BimElement[];
+  /** What its owner says they are doing on it (`branches.work`). */
+  readonly doing?: string;
 }
 
 /** The access panel type with its body naming a display name, as an older server stored it (G-712). */
@@ -90,6 +93,7 @@ export const SHOWCASE_COPIES: readonly ShowcaseCopy[] = [
     role: "coordination",
     party: "firm:gc",
     edits: [{ type: "set_parameters", id: "dc-crah-1", scope: "instance", values: { chw_loop: "Primary CHW (GC: confirm hanger spacing at busway)" } } as Command, SHOWCASE_BRANCH_QUESTION],
+    doing: SHOWCASE_BRANCH_WORK,
   },
   { name: "Owner review (DD)", role: "proposal", party: "owner", edits: [] },
   {
@@ -261,6 +265,10 @@ export async function seedShowcaseCopies(host: InMemoryBranchHost, now: () => st
       revision = outcome.revision;
     }
     made.push({ name: spec.name, modelId, revision });
+    if (spec.doing !== undefined) {
+      const said = { line: row.lineage.id, person: spec.party, kind: "human" as const, name: spec.party, doing: spec.doing, at: now() };
+      await host.registry.changeWorkNotes(base, (notes) => [...notes, said]);
+    }
     if (spec.parentEditsAfterFork?.length && parentRow) {
       const parentModelId = lineageModelId(base, parentRow.lineage);
       const parentServed = await host.open(parentModelId);

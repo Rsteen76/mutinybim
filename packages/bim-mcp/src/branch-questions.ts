@@ -106,7 +106,7 @@ async function someAtOnce<T>(items: readonly T[], endsAt: number, work: (item: T
 }
 
 /** The answer if it comes by `endsAt`; undefined when it is late or fails. */
-async function inTime<T>(answer: Promise<T>, endsAt: number): Promise<T | undefined> {
+export async function inTime<T>(answer: Promise<T>, endsAt: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<undefined>((done) => { timer = setTimeout(() => done(undefined), Math.max(0, endsAt - Date.now())); });
   try {
@@ -208,10 +208,15 @@ export function quotedLines(questions: SliceBranchQuestions["questions"], hereId
 
 /** Whether the caller can still read every line these answers came from, checked by opening each again. */
 export async function canStillReadLines(host: Reader, extra: unknown, target: Target, modelId: string, lineIds: readonly string[]): Promise<boolean> {
+  return (await readableLines(host, extra, target, modelId, lineIds, SCRIPT_BRANCH_QUESTION_LIMITS.waitMs)).size === lineIds.length;
+}
+
+/** Which of these lines the caller can open now. One that doesn't answer in time isn't among them. */
+export async function readableLines(host: Reader, extra: unknown, target: Target, modelId: string, lineIds: readonly string[], waitMs: number): Promise<ReadonlySet<string>> {
   const baseModelId = baseModelOf(modelId);
-  let open = 0;
-  await someAtOnce(lineIds, Date.now() + SCRIPT_BRANCH_QUESTION_LIMITS.waitMs, async (id) => {
-    if (await openLine(host, extra, target, { id, name: id, modelId: id === MAIN_LINE_ID ? baseModelId : branchModelId(baseModelId, id) }, () => true)) open += 1;
+  const open = new Set<string>();
+  await someAtOnce(lineIds, Date.now() + waitMs, async (id) => {
+    if (await openLine(host, extra, target, { id, name: id, modelId: id === MAIN_LINE_ID ? baseModelId : branchModelId(baseModelId, id) }, () => true)) open.add(id);
   });
-  return open === lineIds.length;
+  return new Set(open);
 }

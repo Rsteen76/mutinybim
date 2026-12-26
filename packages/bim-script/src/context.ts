@@ -1255,6 +1255,8 @@ export async function runScript(definition: ScriptDefinition, input: RunScriptIn
     const chosen: ScriptBranchAction = pendingBranch;
     const defaultBranchLabel =
       chosen.action === "pull_comment" ? "Post a model pull request comment"
+        : chosen.action === "set_work"
+        ? chosen.doing === null ? "Take back your work note" : `Say what you are working on: ${chosen.doing}`
         : chosen.action === "merge_into"
         ? `Merge ${chosen.source ? `branch "${chosen.source}"` : "the current branch"} into branch "${chosen.target}"${chosen.summary ? `: ${chosen.summary}` : ""}`
         : chosen.action === "rebase"

@@ -136,6 +136,7 @@ import { compactGovernance } from "./governance-summary";
 import { buildLineExcerpt, buildReplaceFailedExcerpt, extractErrorLineNumber, grepScriptSource, sliceScriptSource, type ScriptSourceRange } from "./source-inspect";
 import { savedEarlier } from "./saved-earlier";
 import { SCRIPT_APPLY_TOOL, SCRIPT_SAVE_PART_TYPE_TOOL, scriptRunAllowed } from "./tier";
+import { readWorkNotes, SCRIPT_WORK_NOTE_LIMITS, setWorkNote, workNoteLines } from "../work-notes";
 import { canStillReadLines, quotedLines, readBranchQuestions, SCRIPT_BRANCH_QUESTION_LIMITS } from "../branch-questions";
 import { abandonedRunSignal, applyApprovalHooks, applySaveKey, createApplyLedger, pinApplyAccess, pinApplyLines, refusedReplay, setApplyPhase, type ApplyAccess } from "./apply-ledger";
 import { APPROVAL_STAGE, noteScriptMs, stage, withStages } from "./stages";
@@ -1240,7 +1241,11 @@ async function scriptInputFor(helpers: ScriptToolHelpers, extra: unknown, args: 
       ? await readBranchQuestions(helpers, extra, args, session, liveBranches, script.reads.branchQuestions, SCRIPT_BRANCH_QUESTION_LIMITS)
       : undefined;
     if (asked?.ok === false) throw new ScriptToolRefusal(asked.message);
-    if (asked) pinApplyLines(quotedLines(asked.read.questions, session.branch?.()?.branchId ?? MAIN_LINE_ID));
+    const work = script.reads.branchWork && branchesAvailable ? await readWorkNotes(helpers, extra, args, session, SCRIPT_WORK_NOTE_LIMITS) : null;
+    if (asked || work) {
+      const here = session.branch?.()?.branchId ?? MAIN_LINE_ID;
+      pinApplyLines([...new Set([...quotedLines(asked?.read.questions ?? [], here), ...workNoteLines(work, here)])]);
+    }
     const undo = script.reads.undo !== undefined ? await readUndoHistory(session, script.reads.undo, head.revision, branchRef?.baseRevision) : undefined;
     // A branch's open merge proposal and its automated checks ride on `branches.list` / `branches.current`.
     const proposals = branchesAvailable && PROPOSALS_SCRIPT_USAGE_RE.test(script.source)
@@ -1253,6 +1258,7 @@ async function scriptInputFor(helpers: ScriptToolHelpers, extra: unknown, args: 
         ...(undo ? { undo } : {}),
         ...(pullRequests ? { pullRequests } : {}),
         ...(asked ? { branchQuestions: asked.read } : {}),
+        ...(work ? { branchWork: work } : {}),
         ...(branchesAvailable ? sliceBranchContext(branchRef, liveBranches, proposals) : {}),
         ...(args.seedRevision !== undefined ? { seedRevision: args.seedRevision } : {}),
         ...(linkedSources ? { linkedSources } : {}),
@@ -1369,9 +1375,10 @@ async function runScriptInput(helpers: ScriptToolHelpers, extra: unknown, args: 
       throw new ScriptToolRefusal("The model review or your access changed. Read it again.");
     }
   }
-  const lines = quotedLines(input.slice.branchQuestions?.questions ?? [], parseBranchModelId(input.head.modelId)?.branchId ?? MAIN_LINE_ID);
+  const here = parseBranchModelId(input.head.modelId)?.branchId ?? MAIN_LINE_ID;
+  const lines = [...new Set([...quotedLines(input.slice.branchQuestions?.questions ?? [], here), ...workNoteLines(input.slice.branchWork, here)])];
   if (lines.length > 0 && !await canStillReadLines(helpers, extra, args, input.head.modelId, lines)) {
-    throw new ScriptToolRefusal("Access to another branch changed while the script ran. Read the questions again.");
+    throw new ScriptToolRefusal("Access to another branch changed while the script ran. Read the questions and work notes again.");
   }
   // Findings can name records on other copies. The runner is asynchronous,
   // so check access to those copies again before releasing derived output.
@@ -1779,6 +1786,10 @@ function validateBranchActionLive(action: ScriptBranchAction, run: RunOnModel, c
     }
     return null;
   }
+  if (action.action === "set_work") {
+    const on = run.branchRef ?? null;
+    return on && !branchAcceptsEdits(on.state) ? `Branch "${on.name}" (${on.branchId}) is ${on.state}, so nobody is working on it.` : null;
+  }
   if (action.action === "close") return closeTarget?.ok ? null : closeTarget?.message ?? NO_BRANCHES_MESSAGE;
   if (action.action === "merge_into") {
     const resolved = resolveMergeIntoTargets(known, run.branchRef ?? null, action.source, action.target);
@@ -1830,6 +1841,11 @@ function branchActionApprovalSummary(modelId: string, action: ScriptBranchAction
       : action.threadId ? "reply to thread " + action.threadId
       : action.anchor ? "comment on " + canonicalJson(action.anchor) : "start a thread";
     return `${target} on model pull request ${action.id} (version ${action.version}) as the assistant with this text: ${JSON.stringify(action.body)}`;
+  }
+  if (action.action === "set_work") {
+    const on = current ? `branch "${current.name}" (${current.branchId})` : "Main";
+    return action.doing === null ? `take back the assistant's work note on ${on} of model ${modelId}`
+      : `tell everyone who can open ${on} of model ${modelId} what the assistant is working on: ${JSON.stringify(action.doing)} (the model doesn't change)`;
   }
   if (action.action === "merge_into") {
     const group = action.resolutions?.find(r => "elementIds" in r);
@@ -4360,6 +4376,7 @@ export function registerBimScriptTools(server: McpServer, rawHelpers: ScriptTool
               if (branchAction.action === "checkout") {
                 return branchActions.checkout({ session, target: branchAction.target });
               }
+              if (branchAction.action === "set_work") return setWorkNote(session, branchAction.doing);
               if (branchAction.action === "close") {
                 const closeFn = branchActions.close ?? closeBranchSession;
                 return closeFn({

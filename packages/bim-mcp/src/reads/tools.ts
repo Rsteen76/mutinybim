@@ -9,6 +9,7 @@ import { validateBranchModelArgs, withBranchRouting } from "../branches";
 import type { ReadToolHost, RequirementsBinding } from "../host";
 import { BRANCH_ARG, PROJECT_SCHEMAS, area, type CoreSchemas } from "../schemas";
 import { readBranchQuestions, SUMMARY_BRANCH_QUESTION_LIMITS } from "../branch-questions";
+import { readWorkNotes, SUMMARY_WORK_NOTE_LIMITS, workNotesSummary } from "../work-notes";
 import { notPlacedYet, otherBranchQuestions, questionsList, servedFromLinks, withDesignFacts } from "./design-reads";
 import { agentImpactOfRemoving, agentWhy } from "./graph";
 import { waitForRequests } from "./asked";
@@ -110,6 +111,7 @@ export function registerBimSummaryReadTools(server: McpServer, rawHost: ReadTool
             const current_branch = cur
               ? { id: cur.branchId, name: cur.name, state: cur.state, base_revision: cur.baseRevision }
               : null;
+            let work: Record<string, unknown> | undefined;
             let elsewhere: ReturnType<typeof otherBranchQuestions> | undefined;
             let branches: Array<{ id: string; name: string; state: string; base_revision: number }> | undefined;
             try {
@@ -124,6 +126,8 @@ export function registerBimSummaryReadTools(server: McpServer, rawHost: ReadTool
                 if (host.withModel) {
                   const asked = await readBranchQuestions({ withModel: host.withModel }, extra, args, s, ans.branches, true, SUMMARY_BRANCH_QUESTION_LIMITS, ask ?? undefined);
                   if (asked?.ok && (asked.read.total > 0 || asked.read.notRead)) elsewhere = otherBranchQuestions(asked.read);
+                  const notes = await readWorkNotes({ withModel: host.withModel }, extra, args, s, SUMMARY_WORK_NOTE_LIMITS);
+                  if (notes && (notes.notes.length > 0 || notes.notRead)) work = workNotesSummary(notes);
                 }
               }
             } catch {
@@ -132,6 +136,7 @@ export function registerBimSummaryReadTools(server: McpServer, rawHost: ReadTool
             branchBlock = {
               current_branch,
               ...(branches ? { branches } : {}),
+              ...(work ? { work } : {}),
               ...(elsewhere ? { questions_on_other_branches: elsewhere } : {}),
             };
           }

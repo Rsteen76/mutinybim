@@ -8,7 +8,10 @@ export const SHOWCASE_BRANCH_QUESTION: Command = {
   questions: [{ questionId: "q-g713-busway", number: "Q-G713", text: "Can CRAH-1 keep 36 in. clear on the busway side?", askOf: SHOWCASE_ASKED_BRANCH, anchor: { elementIds: ["dc-crah-1"] } }],
 };
 
-/** Showcase sheet G-713: agents on separate branches ask and answer without writing on each other's branch. */
+/** What the asking branch says it is working on (`branches.work`). The demo server seeds it beside the branch list. */
+export const SHOWCASE_BRANCH_WORK = "Marking up the busway run near CRAH-1. Not moving equipment.";
+
+/** Showcase sheet G-713: agents on separate branches ask and answer without writing on each other's branch, and say what they are working on. */
 export function branchMessagesShowcaseCommands(): readonly Command[] {
   const sheetId = "sheet-g713-branch-messages";
   const paragraph = (text: string, bold = false) => ({ runs: [{ text, bold }] });
@@ -33,6 +36,11 @@ export function branchMessagesShowcaseCommands(): readonly Command[] {
         paragraph("4. Read the summary on the branch that asked. The reply is waiting there. Its revision has not changed, and its open previews still apply."),
         paragraph("5. Answer the question on its own branch to close it. Neither branch lists it after that."),
         paragraph("6. Every read uses the reader's own access. A branch they can't open is never read. Asking and replying need the same approval as any edit."),
+        paragraph(""),
+        paragraph("SAY WHAT YOU ARE WORKING ON", true),
+        paragraph('7. Run the work-notes example with step "say" on your branch. One line says what you are doing. A new one replaces it.'),
+        paragraph("8. Read the summary on any other branch. work lists who is doing what. The model and its revision have not changed."),
+        paragraph("9. A note goes when its branch closes, or after 14 days. It reserves nothing and approves nothing."),
       ],
     },
   ];

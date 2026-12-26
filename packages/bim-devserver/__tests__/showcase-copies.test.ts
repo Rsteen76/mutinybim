@@ -1,7 +1,7 @@
 import { createShowcaseDemoModel } from "@permitzip/bim-first-party/seed";
 import { ROOT_LINEAGE_ID } from "@permitzip/bim-kernel/lineages";
 import { InMemoryBranchHost } from "@permitzip/bim-sync";
-import { SHOWCASE_CANOPY_WALL, SHOWCASE_CLOSABLE_BRANCH, SHOWCASE_FACADE_BRANCH, SHOWCASE_LEVELS_BRANCH, SHOWCASE_MEZZANINE_LEVEL, SHOWCASE_MEZZANINE_WALL, SHOWCASE_STOREFRONT_WALL, SHOWCASE_STORED_BRANCH, SHOWCASE_STORED_MATERIAL, SHOWCASE_STORED_TYPE, SHOWCASE_TRADE_BRANCH, SHOWCASE_UNIFIED_BRANCH } from "@permitzip/bim-first-party/seed";
+import { SHOWCASE_BRANCH_WORK, SHOWCASE_CANOPY_WALL, SHOWCASE_CLOSABLE_BRANCH, SHOWCASE_FACADE_BRANCH, SHOWCASE_LEVELS_BRANCH, SHOWCASE_MEZZANINE_LEVEL, SHOWCASE_MEZZANINE_WALL, SHOWCASE_STOREFRONT_WALL, SHOWCASE_STORED_BRANCH, SHOWCASE_STORED_MATERIAL, SHOWCASE_STORED_TYPE, SHOWCASE_TRADE_BRANCH, SHOWCASE_UNIFIED_BRANCH } from "@permitzip/bim-first-party/seed";
 import { SHOWCASE_COPIES, seedShowcaseCopies } from "../src/showcase-copies";
 
 /**
@@ -36,6 +36,9 @@ describe("Showcase working copies", () => {
     expect(asking.elements["q-g713-busway"]).toMatchObject({ kind: "question", askOf: option.lineage.name });
     expect(optionHead.elements["q-g713-busway"]).toBeUndefined();
     expect(after.elements["q-g713-busway"]).toBeUndefined();
+
+    // Its work note is beside the branch list, in no copy.
+    expect(await host.registry.workNotes(before.modelId)).toMatchObject([{ line: rows.find((r) => r.lineage.name === "GC busway coordination")!.lineage.id, kind: "human", doing: SHOWCASE_BRANCH_WORK }]);
 
     const owner = await (await host.open(made[2]!.modelId))!.sequencer.head();
     expect(owner.elements["dc-crah-1"]).toEqual(before.elements["dc-crah-1"]);

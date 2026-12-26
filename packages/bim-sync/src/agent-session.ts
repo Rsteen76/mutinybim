@@ -245,6 +245,11 @@ export class AgentSession {
     return this.client.branchesAvailable();
   }
 
+  /** The model server keeps what each author says they are doing on each line. */
+  workNotesAvailable(): boolean {
+    return this.client.workNotesAvailable();
+  }
+
   /** The model server answers `coverage_check` here (round 9). */
   /** #1339: the server merges branches into branches and forks named branches. */
   mergeIntoAvailable(): boolean {

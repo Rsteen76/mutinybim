@@ -30,6 +30,12 @@ export type AgentBranchResult =
       readonly message: string;
     }
   | {
+      /** The caller's work note on the session's line was saved or taken back. The model didn't change. */
+      readonly status: "work_set";
+      readonly branch: BranchRef | null;
+      readonly message: string;
+    }
+  | {
       readonly status: "rebased" | "up_to_date";
       readonly branch: BranchRef;
       readonly previousBaseRevision: number;
