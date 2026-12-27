@@ -79,6 +79,40 @@ describe("strips", () => {
     }
   });
 
+  it("deducts the middle of two crossed stems under an elevated strip only once", () => {
+    const a = wall("A", [-100, 0], [100, 0], { end: 0 });
+    const b = wall("B", [0, -50], [0, 50], { end: 0 });
+    const c = wall("C", [-50, -50], [50, 50], { top: -12, base: -12, stem: false, end: 0 });
+    // The 45 degree strip covers the entire 8 by 8 crossing for 8 in of height.
+    const crossed = (300 - 8) * 8 * 24;
+    const inStrip = (2 * 8 * 16 * Math.SQRT2 - 8 * 8) * 8;
+    for (const walls of [[a, b, c], [c, b, a], [b, c, a]]) {
+      const result = plan(walls);
+      expect(result.complete).toBe(true);
+      expect(result.concreteMm3.stems / IN3).toBeCloseTo(crossed - inStrip, 2);
+    }
+  });
+
+  it.each([0, 25])("keeps disjoint transverse stems independent with %i in of skew on a long strip", (skew) => {
+    const count = 128;
+    const a = wall("A", [0, 0], [32 * (count + 1), 0], { end: 0 });
+    const rows = Array.from({ length: count }, (_, i) => {
+      const x = (i + 1) * 32;
+      return wall("B" + i, [x - skew, -50], [x + skew, 50], { end: 0 });
+    });
+    const result = plan([a, ...rows]);
+    expect(result.complete).toBe(true);
+    expect(result.concreteMm3.stems / IN3).toBeCloseTo((32 * (count + 1) + count * (100 - 8) * Math.hypot(1, skew / 50)) * 8 * 24, 2);
+  });
+
+  it("deducts only the height of a pad passing through a lower stem", () => {
+    const a = wall("A", [-100, 0], [100, 0], { end: 0 });
+    const result = plan([a], [column("C", 0, 0, 24, { top: -12, base: -12 })]);
+    expect(result.complete).toBe(true);
+    expect(result.concreteMm3.pads / IN3).toBeCloseTo(24 * 24 * 12, 3);
+    expect(result.concreteMm3.stems / IN3).toBeCloseTo(200 * 8 * 24 - 24 * 8 * 12, 3);
+  });
+
   it("clips a crossing to the actual stem height even without an upper stem", () => {
     const a = wall("A", [-100, 0], [100, 0], { end: 0, base: -18 });
     const b = wall("B", [0, -50], [0, 50], { end: 0, top: -12, base: -12, stem: false });

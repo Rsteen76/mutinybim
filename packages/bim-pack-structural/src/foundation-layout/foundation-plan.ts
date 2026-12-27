@@ -284,6 +284,7 @@ export function planFoundation(input: FoundationPlanInputs): FoundationPlan {
   const footed: readonly { readonly id: string; readonly label: string; readonly size: StripSize }[] = [...lines, ...curves];
   // Pads, and what runs into them.
   const pads: PlannedPad[] = [];
+  const higherPads: { strip: string; pad: string }[] = [];
   const pedestals: PlannedPedestal[] = [];
   const standing: { readonly columnId: string; readonly line: Line; readonly t: number }[] = [];
   const layPad = (hostId: string, label: string, carries: readonly string[], pad: PadSize, at: Vec2, rotationDeg: number) => {
@@ -300,6 +301,7 @@ export function planFoundation(input: FoundationPlanInputs): FoundationPlan {
       if (Math.abs(step) > TOL) {
         const [lowTop, highBottom] = step > 0 ? [l.size.topMm, pad.topMm - pad.thicknessMm] : [pad.topMm, l.size.topMm - l.size.thicknessMm];
         if (highBottom < lowTop - TOL) { add("error", "top-differs", [l.id, hostId], `The pad under ${label} and the strip under ${l.label} overlap with tops ${say(Math.abs(step))} apart. Give them one top.`); continue; }
+        if (step > 0) higherPads.push({ strip: l.id, pad: hostId });
         add("warning", "passes-over", [l.id, hostId], `The pad under ${label} and the strip under ${l.label} cross at different heights without touching.`);
         continue;
       }
@@ -473,23 +475,42 @@ export function planFoundation(input: FoundationPlanInputs): FoundationPlan {
       stems.push({ hostId: wall.id, runMm: tidy(l?.len ?? (c ? arcLength(c.arc) : 0)), start: run.start, end: run.end, ...(c ? { arc: c.arc } : {}), thicknessMm: tidy(stem.thicknessMm), heightMm: tidy(gap), baseMm: tidy(strip.topMm), volumeMm3: run.long * stem.thicknessMm * gap });
     }
   }
-  // A tee's stem runs to the other's center line, and a crossing passes through it: counted once.
+  // Footings take priority over stems. Assign shared stem volume to the
+  // higher stem, breaking ties by id. Union all cuts on each remaining stem
+  // in one sweep so a third solid cannot deduct the same volume again.
   const stemOf = new Map(stems.map((s) => [s.hostId, s]));
   let shared = 0;
-  for (const j of joints) {
-    const [a, b] = [stemOf.get(j.between[0]), stemOf.get(j.between[1])];
-    if (!a || !b || (j.kind !== "tee" && j.kind !== "cross")) continue;
-    shared += a.thicknessMm * b.thicknessMm * Math.min(a.heightMm, b.heightMm) * (j.kind === "tee" ? 0.5 : 1) / (sines.get(j.between.join("|")) ?? 1);
-  }
-  // At grade-separated crossings the lower stem can run through both the upper
-  // footing and the upper stem. Give the upper solids priority. Sweep their
-  // actual outlines by height so several crossings never debit one stem twice.
   const above = new Map<PlannedStem, { outline: readonly Vec2[]; bottom: number; top: number }[]>();
   const stemBand = (s: PlannedStem) => {
     const v = sub(s.end, s.start), len = Math.hypot(v.x, v.y);
     return len > 0 ? band(s.start, { x: v.x / len, y: v.y / len }, 0, len, s.thicknessMm / 2) : [];
   };
+  for (const pair of higherPads) {
+    const lower = stemOf.get(pair.strip), pad = solidOf.get(pair.pad);
+    if (!lower || !pad || pad.bottom >= lower.baseMm + lower.heightMm) continue;
+    if (lower.arc) {
+      add("error", "stem-overlap", [pair.strip, pair.pad], "Check the curved stem against the higher pad before using this quantity.");
+      continue;
+    }
+    const cuts = above.get(lower) ?? [];
+    cuts.push(pad);
+    above.set(lower, cuts);
+  }
   for (const j of joints) {
+    if (j.kind === "tee" || j.kind === "cross") {
+      const a = stemOf.get(j.between[0]), b = stemOf.get(j.between[1]);
+      if (!a || !b) continue;
+      if (a.arc || b.arc) {
+        // Retain the tangent calculation for curved junctions.
+        shared += a.thicknessMm * b.thicknessMm * Math.min(a.heightMm, b.heightMm) * (j.kind === "tee" ? 0.5 : 1) / (sines.get(j.between.join("|")) ?? 1);
+        continue;
+      }
+      const [lower, upper] = a.hostId < b.hostId ? [a, b] : [b, a];
+      const cuts = above.get(lower) ?? [];
+      cuts.push({ outline: stemBand(upper), bottom: upper.baseMm, top: upper.baseMm + upper.heightMm });
+      above.set(lower, cuts);
+      continue;
+    }
     if (j.kind !== "over") continue;
     const [lo, hi] = j.stepMm > 0 ? j.between : [j.between[1], j.between[0]] as const;
     const lower = stemOf.get(lo), upper = stemOf.get(hi), strip = solidOf.get(hi);
@@ -501,20 +522,37 @@ export function planFoundation(input: FoundationPlanInputs): FoundationPlan {
   }
   for (const [stem, cuts] of above) {
     const outline = stemBand(stem);
-    const z0 = stem.baseMm, z1 = z0 + stem.heightMm;
-    const levels = [z0, ...new Set(cuts.flatMap(c => [c.top, c.bottom]).filter(z => z > z0 && z < z1)), z1].sort((a, b) => a - b);
-    let previous = z0;
-    for (const top of levels.slice(1)) {
-      const bot = previous;
-      previous = top;
-      const active = cuts.filter(c => c.top > bot && c.bottom < top);
-      if (!active.length) continue;
-      const area = planAreaCoverage({ outline }, [], active);
-      if (typeof area === "string") {
-        add("error", "stem-overlap", [stem.hostId], `Can't measure the crossed stem under ${name(stem.hostId)}. ${area}`);
-        break;
+    // Disjoint projections cannot share volume. Sweep each cluster separately
+    // so a long wall with many isolated crossings stays within the polygon budget.
+    const axis = sub(stem.end, stem.start);
+    const ranges = cuts.map((cut) => {
+      const stations = clipPolygonToConvex(cut.outline, outline).map((p) => dot(sub(p, stem.start), axis));
+      return { cut, start: Math.min(...stations), end: Math.max(...stations) };
+    }).filter((range) => range.start <= range.end).sort((a, b) => a.start - b.start);
+    const groups: (typeof cuts)[] = [];
+    let end = -Infinity;
+    for (const range of ranges) {
+      const last = groups.at(-1);
+      if (!last || range.start >= end) groups.push([range.cut]);
+      else last.push(range.cut);
+      end = Math.max(end, range.end);
+    }
+    for (const group of groups) {
+      const z0 = stem.baseMm, z1 = z0 + stem.heightMm;
+      const levels = [z0, ...new Set(group.flatMap(c => [c.top, c.bottom]).filter(z => z > z0 && z < z1)), z1].sort((a, b) => a - b);
+      let previous = z0;
+      for (const top of levels.slice(1)) {
+        const bot = previous;
+        previous = top;
+        const active = group.filter(c => c.top > bot && c.bottom < top);
+        if (!active.length) continue;
+        const area = planAreaCoverage({ outline }, [], active);
+        if (typeof area === "string") {
+          add("error", "stem-overlap", [stem.hostId], `Can't measure the crossed stem under ${name(stem.hostId)}. ${area}`);
+          break;
+        }
+        shared += measureIn(area.coveredArea, "mm2") * (top - bot);
       }
-      shared += measureIn(area.coveredArea, "mm2") * (top - bot);
     }
   }
   for (const p of pedestals) for (const s of stems) {
