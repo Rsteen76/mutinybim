@@ -2187,6 +2187,83 @@ export default defineScript({
 });
 ```
 
+## Psychrometric charts
+
+An air handler's process (return, outdoor, mixed, off the coil, supply) placed from dry bulb and wet bulb, and a day of room and supply air placed from relative humidity and dew point, both with charts.create on the mechanical add-on's psychrometric axes with a 60% relative humidity limit that follows its curve. Places both on M-601 and reads the humidity ratios back with charts.values. The states are typed, so both print TYPED VALUES.
+
+Run it: `npm run example -- psychrometric-chart`, or paste it to an assistant connected to the tool server. Source: [`packages/bim-script/examples/psychrometric-chart.ts`](../../packages/bim-script/examples/psychrometric-chart.ts).
+
+```ts
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * A psychrometric chart: an air handler's process and a day of room and supply
+ * air, with the room humidity limit as a curve.
+ *
+ * The add-on's axis system places a state from dry bulb and one of humidity
+ * ratio, wet bulb, relative humidity or dew point, at the site's barometric
+ * pressure. The states here are made up and typed, so both charts print TYPED
+ * VALUES. For a unit whose design load is saved on it, use the live source
+ * instead: `data: { source: "mech.unit_air_states", params: { unit: id } }`.
+ *
+ * Run it: `npm run example -- psychrometric-chart`.
+ */
+import { charts, defineScript, documents, units } from "@permitzip/bim-script";
+
+/** Point, dry bulb °F, wet bulb °F, in the order the air goes. */
+const PROCESS = [["Return", 76, 63.5], ["Outdoor", 95, 78], ["Mixed", 80, 67.3], ["Off the coil", 54, 53.2], ["Supply", 56, 54]] as const;
+/** Hour, room dry bulb °F and relative humidity %, supply dry bulb and dew point °F. */
+const DAY = [[2, 78, 62, 60, 55], [6, 77, 66, 59, 56], [10, 75, 57, 56, 53], [14, 75, 54, 55, 52], [18, 75.5, 56, 56, 53], [22, 77, 60, 59, 55]] as const;
+const LIMIT = { axis: "relative_humidity", at: { value: 60, unit: "%" }, label: "60% RH LIMIT" };
+
+export default defineScript({
+  kind: "layout",
+  reads: { levels: true, kinds: ["view", "sheet", "viewport"] },
+  notes: { publicNote: "Added two psychrometric charts from typed states: an air handler's process, and room and supply air through a day." },
+  parameters: {},
+  run(ctx) {
+    const space = charts.spaces(ctx).find((s) => s.id === "mech.psychrometric");
+    if (!space) return ctx.report("charts", "This model doesn't use the mechanical add-on, which brings the psychrometric chart.");
+    const axes = { x: { unit: "degF", min: 40, max: 110 }, y: { unit: "gr/lb", min: 0, max: 160 } };
+
+    const process = charts.create(ctx, {
+      name: "AHU-1 air states",
+      space: space.id,
+      data: charts.table({ columns: [{ id: "point", label: "Point" }, { id: "db", label: "Dry bulb", unit: "degF" }, { id: "wb", label: "Wet bulb", unit: "degF" }], rows: PROCESS }),
+      // The line needs no legend entry: the named points say what it is.
+      layers: [
+        { mark: "line", fields: { dry_bulb: "db", wet_bulb: "wb" }, label: "Process", named: "none" },
+        { mark: "scatter", fields: { dry_bulb: "db", wet_bulb: "wb", label: "point" }, label: "AHU-1 air", named: "none" },
+      ],
+      ...axes,
+      references: [LIMIT],
+    });
+    const day = charts.create(ctx, {
+      name: "A day of room and supply air",
+      space: space.id,
+      data: charts.table({
+        columns: [{ id: "hour", label: "Hour" }, { id: "room", label: "Room dry bulb", unit: "degF" }, { id: "rh", label: "Room humidity", unit: "%" }, { id: "supply", label: "Supply dry bulb", unit: "degF" }, { id: "dew", label: "Supply dew point", unit: "degF" }],
+        rows: DAY,
+      }),
+      layers: [
+        { mark: "scatter", fields: { dry_bulb: "room", relative_humidity: "rh" }, label: "Room" },
+        { mark: "scatter", fields: { dry_bulb: "supply", dew_point: "dew" }, label: "Supply air" },
+      ],
+      ...axes,
+      references: [LIMIT],
+    });
+
+    const sheet = documents.sheet(ctx, { number: "M-601", name: "Psychrometric charts" });
+    documents.place(ctx, sheet, process, { x: units.mm(180), y: units.mm(330) });
+    documents.place(ctx, sheet, day, { x: units.mm(420), y: units.mm(330) });
+
+    const drawn = charts.values(ctx, process);
+    ctx.report("AHU-1 air", drawn.series.filter((s) => s.mark === "scatter").flatMap((s) => s.points.map((p) => p && { point: p.label, dryBulbF: Math.round(p.x * 10) / 10, grainsPerLb: Math.round(p.y * 10) / 10 })));
+    ctx.report("What prints under it", [...drawn.statuses, ...drawn.notes]);
+    ctx.label("Two psychrometric charts on M-601");
+  },
+});
+```
+
 ## Air terminal design airflow
 
 Saves a 6x6 ceiling exhaust grille drawn without an airflow parameter, connects three with mechanical.connectDiffusers, then uses mechanical.setTerminalAirflow to give each already connected grille 50 CFM and sizes the ERV exhaust run from their combined 150 CFM.
@@ -23239,6 +23316,129 @@ export default defineScript({
         compared: issues.filter((issue) => issue.severity !== "error").map((issue) => issue.message),
       });
     }
+  },
+});
+```
+
+## Site yield study on Parcel B-1 (C-118)
+
+Works the most floor area, units and stalls Parcel B-1's zoning envelope allows from stated controls, names the binding control, and shows a missing input stopping the study. Reads only.
+
+Run it: `npm run example -- site-yield-study --showcase`, or paste it to an assistant connected to the tool server on the Showcase model. Source: [`packages/bim-script/examples/site-yield-study.ts`](../../packages/bim-script/examples/site-yield-study.ts).
+
+```ts
+/**
+ * Site yield study on the Showcase's Parcel B-1: the most floor area and
+ * homes its zoning envelope allows, with every step and where it came from.
+ * The controls are made up for this example and say so. The FAR is the one
+ * stored on the parcel and is not marked verified, so the study reports
+ * not_checked with its figures, the way the C-118 sheet does. A second run
+ * leaves the coverage limit out to show that a missing input stops the
+ * study instead of falling back to a default. Reads only; writes nothing.
+ *
+ * Run: npm run example -- site-yield-study --showcase
+ */
+import { defineScript, civil, units } from "@permitzip/bim-script";
+
+const table = "Synthetic C-2 zoning table for the Showcase (made-up figures)";
+
+export default defineScript({
+  kind: "layout",
+  reads: { kinds: ["zone"] },
+  parameters: {},
+  run(ctx) {
+    ctx.label("Work the site yield of Parcel B-1");
+    const study = civil.yieldStudy(ctx, "civil-parcel-1", {
+      display: "imperial",
+      controls: {
+        maxHeight: { value: units.ft(65), source: table + ", maximum height", verified: true },
+        maxFar: { fromParcel: true },
+        maxCoveragePct: { value: 60, source: table + ", maximum lot coverage", verified: true },
+      },
+      floorToFloor: { ground: units.ft(15), typical: units.ft(10.5) },
+      efficiency: 0.82,
+      unitSize: units.of("area", 850, "ft2"),
+      parkingPerUnit: 1,
+      basis: "Showcase test-fit assumptions (made up)",
+    });
+    ctx.report("Parcel B-1 yield", study);
+    // Without the Showcase's parcel and setback zone there is nothing to work: the study says so.
+    if (study.state === "blocked") return;
+
+    const incomplete = civil.yieldStudy(ctx, "civil-parcel-1", {
+      display: "metric",
+      controls: {
+        maxHeight: { value: units.m(19.8), source: table + ", maximum height", verified: true },
+        maxFar: { fromParcel: true },
+      },
+      floorToFloor: { ground: units.m(4.5), typical: units.m(3.2) },
+      efficiency: 0.82,
+      unitSize: units.of("area", 79, "m2"),
+    });
+    ctx.report("Without a coverage limit", { state: incomplete.state, missing: incomplete.missing, grossArea: incomplete.grossArea });
+  },
+});
+```
+
+## Live site yield block on a sheet (C-118)
+
+Places Parcel B-1's yield study on a new sheet as a live calculation block that works the read again each time the sheet draws or prints, then raises the parcel's stored FAR and reads the new figures the block prints.
+
+Run it: `npm run example -- site-yield-sheet --showcase`, or paste it to an assistant connected to the tool server on the Showcase model. Source: [`packages/bim-script/examples/site-yield-sheet.ts`](../../packages/bim-script/examples/site-yield-sheet.ts).
+
+```ts
+/**
+ * Site yield sheet: places Parcel B-1's yield study on a sheet as a live
+ * calculation block, the way Showcase C-118 shows it. The block stores the
+ * parcel and the stated controls, never the figures: each time the sheet
+ * draws or prints it works the same read as civil.yieldStudy on the model
+ * as it is. The script then raises the parcel's stored FAR and reads the
+ * study again, to show the figures the block now prints. The controls are
+ * made up for this example and say so.
+ *
+ * Run: npm run example -- site-yield-sheet --showcase
+ */
+import { defineScript, civil, documents, units, type CivilYieldStudySpec } from "@permitzip/bim-script";
+
+const table = "Synthetic C-2 zoning table for the Showcase (made-up figures)";
+
+const study: CivilYieldStudySpec = {
+  display: "imperial",
+  controls: {
+    maxHeight: { value: units.ft(65), source: table + ", maximum height", verified: true },
+    maxFar: { fromParcel: true },
+    maxCoveragePct: { value: 60, source: table + ", maximum lot coverage", verified: true },
+  },
+  floorToFloor: { ground: units.ft(15), typical: units.ft(10.5) },
+  efficiency: 0.82,
+  unitSize: units.of("area", 850, "ft2"),
+  parkingPerUnit: 1,
+  basis: "Showcase test-fit assumptions (made up)",
+};
+
+export default defineScript({
+  kind: "layout",
+  reads: { kinds: ["zone", "sheet"] },
+  parameters: {},
+  notes: { publicNote: "Place Parcel B-1's site yield study on a sheet as a live block, then raise the parcel's FAR to show the block follow it." },
+  run(ctx) {
+    ctx.label("Place Parcel B-1's live yield study on a sheet");
+    const before = civil.yieldStudy(ctx, "civil-parcel-1", study);
+    // Without the Showcase's parcel and setback zone there is nothing to place.
+    if (before.state === "blocked") {
+      ctx.report("Parcel B-1 yield", { state: before.state, reasons: before.reasons });
+      return;
+    }
+    const sheet = documents.sheet(ctx, { number: "C-119", name: "SITE YIELD (LIVE)", discipline: "civil" });
+    const block = civil.placeYieldStudy(ctx, sheet, { x: units.mm(45), y: units.mm(60) }, "civil-parcel-1", study, { title: "PARCEL B-1 SITE YIELD" });
+    // A changed zoning control: the block needs no edit to print the new figures.
+    civil.setZoningRequirements(ctx, "civil-parcel-1", { maxFar: 1 });
+    const after = civil.yieldStudy(ctx, "civil-parcel-1", study);
+    ctx.report("Live yield block", {
+      block,
+      before: { units: before.units, binding: before.binding },
+      after: { units: after.units, binding: after.binding, bindingMessage: after.bindingMessage },
+    });
   },
 });
 ```
