@@ -277,7 +277,7 @@ function openingHost(el: BimElement): { readonly holes: readonly (readonly Vec2[
   if (roof) return { holes: roof.holes ?? [], withHoles: (holes) => roofHolesCommand(roof, holes) };
   const placement = el.kind === "slab" && el.placement?.kind === "area" ? el.placement : null;
   if (!placement) return null;
-  return { holes: placement.holes ?? [], withHoles: (holes) => ({ type: "set_element_placement", elementId: el.id, placement: { ...placement, holes: holes.map((hole) => [...hole]) } }) };
+  return { holes: placement.holes ?? [], withHoles: (holes) => ({ type: "set_element_placement", elementId: el.id, placement: { ...placement, outline: [...placement.outline], holes: holes.map((hole) => [...hole]) } }) };
 }
 
 /** The elements whose own opening in this host a plan point is in (a door in a wall, a skylight in a roof), by mark and id. */
