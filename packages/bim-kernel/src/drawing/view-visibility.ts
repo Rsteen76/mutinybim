@@ -1,30 +1,30 @@
-import { disciplineCovers, disciplineDef } from "../disciplines/registry";
-import { DOCUMENT_ZONE } from "../commands/views";
+import { disciplineCovers, disciplineDef, disciplineListCovers } from "../disciplines/registry";
 import { DEFAULT_CUT_HEIGHT_MM, DEFAULT_RCP_CUT_HEIGHT_MM, resolveViewProps } from "../documents";
 import { modelLevels, viewFloorMm, viewLevelNames, viewModelLevel } from "../levels";
 import { levelOf } from "../fields/providers/level-room";
-import { forEachPartitionMember, partitionMembers, partitionOf } from "../partition";
+import { DOCUMENT_ZONE, forEachPartitionMember, partitionMembers, partitionOf } from "../partition";
 import { displayContextOf, displayResolver, type DisplayResolver } from "../organization/model";
 import { phaseStandingOf, type PhaseStanding } from "../organization/standing";
 import { elementValues, elementsOfKind, recordsOfKinds } from "../store";
 import { type BimElement, type Level, type ModelState, type ViewElement } from "../types";
 import { kindRowOf, storedField } from "../kinds";
+import { classesOnOtherLevels, classOnLevels } from "../registry/class-plan-graphics-point";
 import { elementKindTable } from "../registry/element-kind-point";
 import { isBuildingStoryLevel, isRoofDatumLevel } from "../routing/levels-across";
 import { classesHiddenAboveCut, elementClass, elementLook } from "../categories/element";
 import { activeCategoryRegistry } from "../categories/registry";
 import { componentBaseMm, componentHeightMm, keepsOwnHeight } from "../elements/component-box";
-import { elementSolid, kindHasBody } from "./solids";
+import { elementSolid, kindHasBody, roughPartHeights, type ElementSolid } from "./solids";
 import { columnVerticalSpan } from "../placement/top-tie";
 import { viewDrawsBox } from "../layout/view-graphics-point";
 
 /** The view's group and phase display for each element. */
-export function organizationDisplay(model: ModelState, view: ViewElement): DisplayResolver {
+export function organizationDisplay(model: ModelState, view: Pick<ViewElement, "viewType" | "props">): DisplayResolver {
   return displayResolver(model, displayContextOf(view));
 }
 
 /** What stands in the view's phase, for the joins and cuts it draws. */
-export function organizationStanding(model: ModelState, view: ViewElement): PhaseStanding {
+export function organizationStanding(model: ModelState, view: Pick<ViewElement, "viewType" | "props">): PhaseStanding {
   return phaseStandingOf(model, displayContextOf(view));
 }
 
@@ -51,12 +51,12 @@ export function leftOutOfDisciplineView(view: Pick<ViewElement, "props">, el: Bi
  * so ductwork routed on "Level 1" draws in a plan of the linked storey "LEVEL 1".
  */
 /** Model elements a view draws from: its level's (same-floor levels too), or everything when it has none. */
-export function viewLevelElements(model: ModelState, view: ViewElement): BimElement[] {
+export function viewLevelElements(model: ModelState, view: Pick<ViewElement, "viewType" | "props">): BimElement[] {
   return levelElements(model, view);
 }
 
 /** Elements drawn in `view` (honouring view templates, discipline, category/system visibility, view range, reached elements from adjacent levels, and phase filters). */
-export function visibleViewLevelElements(model: ModelState, rawView: ViewElement, onlyIds?: ReadonlySet<string>): BimElement[] {
+export function visibleViewLevelElements(model: ModelState, rawView: Pick<ViewElement, "viewType" | "props">, onlyIds?: ReadonlySet<string>): BimElement[] {
   const view = rawView.props?.viewTemplateId ? { ...rawView, props: resolveViewProps(model.elements, rawView).props } : rawView;
   const shownAs = organizationDisplay(model, view);
   const isPlan = view.viewType === "floor_plan" || view.viewType === "ceiling_plan";
@@ -84,7 +84,7 @@ export function visibleViewLevelElements(model: ModelState, rawView: ViewElement
   return out;
 }
 
-export function levelElements(model: ModelState, view: ViewElement, selected?: BimElement[]): BimElement[] {
+export function levelElements(model: ModelState, view: Pick<ViewElement, "viewType" | "props">, selected?: BimElement[]): BimElement[] {
   const names = viewLevelNames(model, view.props?.level, view.props?.levelElevationMm);
   if (!names) return selected ?? elementValues(model.elements);
   const own = selected ? selected.filter(el => names.has(partitionOf(el).level)) : partitionMembers(model, (p) => names.has(p.level));
@@ -95,6 +95,16 @@ export function levelElements(model: ModelState, view: ViewElement, selected?: B
     const columns = selected ? selected.filter(el => el.kind === "column") : elementsOfKind(model.elements, "column");
     const spanningKinds = view.viewType === "floor_plan" ? elementKindTable().kinds.filter((k) => kindRowOf(k)?.spansLevels) : [];
     const spanning = selected ? selected.filter(el => spanningKinds.includes(el.kind)) : recordsOfKinds(model.elements, spanningKinds);
+    // A record whose class draws on other levels too (a chase stated once, shown on every floor it passes through).
+    const wide = view.viewType === "floor_plan" ? classesOnOtherLevels() : null;
+    if (wide && wide.size > 0) {
+      const levelIds: ReadonlySet<string> = new Set(modelLevels(model).filter((l) => names.has(l.name)).map((l) => l.id));
+      const have = new Set(own.map((e) => e.id));
+      for (const el of selected ?? elementsOfKind(model.elements, "component")) {
+        if (el.kind !== "component" || el.classId === undefined || !wide.has(el.classId) || have.has(el.id)) continue;
+        if (classOnLevels(el.classId, el, model.elements).some((id) => levelIds.has(id))) own.push(el);
+      }
+    }
     if (grids.length > 0 || spanning.length > 0 || columns.length > 0) {
       const seen = new Set(own.map((e) => e.id));
       for (const g of grids) {
@@ -192,8 +202,8 @@ function framingLeftOut(props: NonNullable<ViewElement["props"]>): ReadonlySet<s
   const discipline = props.discipline;
   if (!discipline) return new Set();
   const asked = props.showReferenceDisciplines ?? [];
-  const kept = (own: string) => disciplineCovers(own, discipline) || disciplineCovers(discipline, own) || asked.some((d) => d === "all" || disciplineCovers(d, own));
-  return new Set([...classesHiddenAboveCut()].filter(([, own]) => !kept(own)).map(([id]) => id));
+  const kept = (own: string) => disciplineCovers(own, discipline) || disciplineCovers(discipline, own) || disciplineListCovers(asked, own);
+  return new Set([...classesHiddenAboveCut().framing].filter(([, own]) => !kept(own)).map(([id]) => id));
 }
 
 /**
@@ -204,7 +214,8 @@ function framingLeftOut(props: NonNullable<ViewElement["props"]>): ReadonlySet<s
  * framing's own discipline and its sub-disciplines keep it, as does a plan with no discipline or one that lists the
  * framing's discipline in `showReferenceDisciplines`. Ceiling plans keep it.
  *
- * Covers (`ElementKindItem.hiddenAboveCut`: a roof) are left off every plan. A ceiling plan shows
+ * Covers (`ElementKindItem.hiddenAboveCut`: a roof, a gutter or other trim; or a class that says `"every_plan"`: the same
+ * things drawn as placed parts) are left off every plan. A ceiling plan shows
  * the ceilings under the cover, so there the plane is never higher than an ordinary floor plan's cut: a roof its own
  * 9 ft cut passes through is still overhead. A floor plan of a roof level looks down on every roof filed there, a higher
  * one included. Null when nothing loaded asks, or the plan has no level to cut above.
@@ -212,20 +223,33 @@ function framingLeftOut(props: NonNullable<ViewElement["props"]>): ReadonlySet<s
 export function planCutLeavesOut(model: ModelState, rawView: Pick<ViewElement, "viewType" | "props">): ((el: BimElement) => boolean) | null {
   const ceiling = rawView.viewType === "ceiling_plan";
   if (rawView.viewType !== "floor_plan" && !ceiling) return null;
-  const covers = new Set(elementKindTable().kinds.filter((k) => kindRowOf(k)?.hiddenAboveCut));
+  const kinds = new Set(elementKindTable().kinds.filter((k) => kindRowOf(k)?.hiddenAboveCut));
+  const { covers } = classesHiddenAboveCut();
   const view = rawView.props?.viewTemplateId ? { ...rawView, props: resolveViewProps(model.elements, rawView).props } : rawView;
   if (!view.props?.level) return null;
   const framing = ceiling ? new Set<string>() : framingLeftOut(view.props);
-  if (covers.size === 0 && framing.size === 0) return null;
-  const level = viewModelLevel(model, view.props.level, view.props.levelElevationMm);
+  if (kinds.size === 0 && covers.size === 0 && framing.size === 0) return null;
+  const overhead = standsAboveCut(model, view);
+  if (!overhead) return null;
+  const categories = activeCategoryRegistry();
+  const byClass = covers.size > 0 || framing.size > 0;
+  const asks = (el: BimElement) => {
+    if (kinds.has(el.kind)) return true;
+    const cls = byClass ? elementClass(model.elements, el, categories) : null;
+    return cls !== null && (covers.has(cls) || framing.has(cls));
+  };
+  return (el) => asks(el) && overhead(el);
+}
+
+/** Whether an element's whole body stands above the plane a plan leaves overhead work out from (`planCutLeavesOut`). Null for a floor plan of a roof level, which looks down on everything. */
+export function standsAboveCut(model: ModelState, view: Pick<ViewElement, "viewType" | "props">): ((el: BimElement) => boolean) | null {
+  const ceiling = view.viewType === "ceiling_plan";
+  const level = viewModelLevel(model, view.props?.level, view.props?.levelElevationMm);
   if (!ceiling && level && isRoofDatumLevel(level)) return null;
   const cut = planCutHeightMm(view);
   const planeMm = viewFloor(model, view) + (ceiling ? Math.min(cut, DEFAULT_CUT_HEIGHT_MM) : cut);
-  const categories = activeCategoryRegistry();
-  const asks = (el: BimElement) => covers.has(el.kind) || (framing.size > 0 && framing.has(elementClass(model.elements, el, categories) ?? ""));
   return (el) => {
-    if (!asks(el)) return false;
-    const z = cachedHeightRange(model, el, ownFloor(model, el, 0)) ?? cachedMemberHeightRange(model, el);
+    const z = heightRangeAgainst(model, el, ownFloor(model, el, 0), null, planeMm + REACH_EPS_MM) ?? cachedMemberHeightRange(model, el);
     return z !== null && z[0] > planeMm + REACH_EPS_MM;
   };
 }
@@ -252,7 +276,7 @@ export function planHeightRangeExcludes(model: ModelState, view: Pick<ViewElemen
   if (range.lowMm === null && range.highMm === null) return null;
   const drawsBox = viewDrawsBox(view.props);
   return (el) => {
-    const z = cachedHeightRange(model, el, floor) ?? cachedMemberHeightRange(model, el) ?? (drawsBox(el) ? standingBoxRange(model, el) : null);
+    const z = heightRangeAgainst(model, el, floor, range.lowMm, range.highMm) ?? cachedMemberHeightRange(model, el) ?? (drawsBox(el) ? standingBoxRange(model, el) : null);
     return z !== null && ((range.lowMm !== null && z[1] < range.lowMm) || (range.highMm !== null && z[0] > range.highMm));
   };
 }
@@ -345,6 +369,24 @@ function cachedHeightRange(model: ModelState, el: BimElement, floorMm: number): 
 }
 
 /**
+ * An element's heights for one question only: whether its top is over `lowMm`, and its bottom under `highMm` (null:
+ * not asked). A level can hold thousands of modeled parts, and building every solid just to learn which side of a
+ * plane it stands on is most of what a plan costs to draw. So a part's rough heights answer wherever they settle both,
+ * and only a part they don't settle is built. Any other element is always measured.
+ */
+function heightRangeAgainst(model: ModelState, el: BimElement, floorMm: number, lowMm: number | null, highMm: number | null): readonly [number, number] | null {
+  const rough = roughPartHeights(model, el);
+  if (rough) {
+    const { bottomMm, topMm, topOverMm, bottomUnderMm } = rough;
+    // Padding proves exclusion only. Thin or nearly cut-away parts may end inside
+    // that margin, so use the guaranteed extents for inclusion or measure them.
+    if ((lowMm !== null && topMm < lowMm) || (highMm !== null && bottomMm > highMm)) return [bottomMm, topMm];
+    if ((lowMm === null || topOverMm > lowMm) && (highMm === null || bottomUnderMm < highMm)) return [bottomMm, topMm];
+  }
+  return cachedHeightRange(model, el, floorMm);
+}
+
+/**
  * A framing or foundation member's heights from its class body, measured from its own level's floor; null for any other
  * element or one with no body. Only the plan's own range test reads it: work on other levels still reaches into a plan
  * by `otherLevelReach`, as it always has.
@@ -352,14 +394,21 @@ function cachedHeightRange(model: ModelState, el: BimElement, floorMm: number): 
 function memberHeightRange(model: ModelState, el: BimElement): [number, number] | null {
   if (!RANGE_CLIPPED_MEMBER_KINDS.has(el.kind)) return null;
   const solid = elementSolid(model, el, ownFloor(model, el, 0));
-  if (!solid) return null;
+  return solid ? solidHeightRange(solid) : null;
+}
+
+/** Bounds in model mm, before clipping at the cut or far plane. */
+export function solidHeightRange(solid: ElementSolid): [number, number] | null {
   let lo = Infinity;
   let hi = -Infinity;
   const take = (z: number) => {
     if (z < lo) lo = z;
     if (z > hi) hi = z;
   };
-  for (const piece of solid.pieces) for (const q of [...piece.r0, ...piece.r1]) take(q.z);
+  for (const piece of solid.pieces) {
+    for (const q of piece.r0) take(q.z);
+    for (const q of piece.r1) take(q.z);
+  }
   if (solid.mesh) for (let i = 2; i < solid.mesh.positions.length; i += 3) take(solid.mesh.positions[i] ?? 0);
   return Number.isFinite(lo) ? [lo, hi] : null;
 }
@@ -412,7 +461,7 @@ export function otherLevelReach(model: ModelState, view: Pick<ViewElement, "view
   const addIfReached = (el: BimElement) => {
     const floorMm = floors.get(partitionOf(el).level);
     if (floorMm === undefined) return;
-    const z = cachedHeightRange(model, el, floorMm);
+    const z = heightRangeAgainst(model, el, floorMm, reach.lowMm + REACH_EPS_MM, reach.highMm - REACH_EPS_MM);
     if (z !== null && z[1] > reach.lowMm + REACH_EPS_MM && z[0] < reach.highMm - REACH_EPS_MM) out.push({ el, floorMm });
   };
   if (selected) {
@@ -440,17 +489,8 @@ export function planTagDrawn(host: BimElement | undefined, hostsDrawn: ReadonlyS
 export function elementHeightRange(model: ModelState, el: BimElement, floorMm: number): [number, number] | null {
   if (!kindHasBody(el.kind)) return null;
   const solid = elementSolid(model, el, floorMm);
-  if (solid) {
-    let lo = Infinity;
-    let hi = -Infinity;
-    const take = (z: number) => {
-      if (z < lo) lo = z;
-      if (z > hi) hi = z;
-    };
-    for (const piece of solid.pieces) for (const q of [...piece.r0, ...piece.r1]) take(q.z);
-    if (solid.mesh) for (let i = 2; i < solid.mesh.positions.length; i += 3) take(solid.mesh.positions[i] ?? 0);
-    if (Number.isFinite(lo)) return [lo, hi];
-  }
+  const range = solid && solidHeightRange(solid);
+  if (range) return range;
   // A symbol-only part with no 3D solids still sits at its level elevation + offset, so plan view range clips it accurately.
   if (el.kind === "part" && el.planned === undefined) {
     const z = ownFloor(model, el, floorMm) + el.offsetMm;

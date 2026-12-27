@@ -1,4 +1,4 @@
-import { diagramNodes, drainSystemKinds, oneLineItemsExtent, oneLineTextHeight } from "@permitzip/bim-kernel";
+import { diagramNodes, drainSystemKinds, elevationText, oneLineItemsExtent, oneLineTextHeight } from "@permitzip/bim-kernel";
 import type { UnitSystem, DiagramNode, DiagramPipe, ElementId, OneLineItem, OneLineTextLine, PipeLabel, RiserLevel, Vec2 } from "@permitzip/bim-kernel";
 import { edgeLengthText } from "./edge-text";
 import { classifyPlumbingDevice } from "./plumbing-topology";
@@ -35,14 +35,6 @@ const TICK_HALF_MM = 0.85;
 const TICK_OFFSET_MM = 1.1;
 
 const round = (p: Vec2): Vec2 => ({ x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 });
-
-function formatElevationFtIn(mm: number): string {
-  const neg = mm < -0.5;
-  const totalIn = Math.round(Math.abs(mm) / 25.4);
-  const ft = Math.floor(totalIn / 12);
-  const inc = totalIn % 12;
-  return `${neg ? "-" : ""}${ft}'-${inc}"`;
-}
 
 /** Right-handed 30° isometric projection for any viewing azimuth (`sw` default). Vertical Z always maps straight up. */
 export function projectIsometric(p: { readonly x: number; readonly y: number; readonly z: number }, azimuth: IsometricAzimuth = "sw"): Vec2 {
@@ -120,6 +112,8 @@ interface Seg2D {
   readonly db: number;
   readonly len: number;
   readonly id: string;
+  /** Where a nearer pipe crosses in front, in mm along it from `a`. */
+  readonly gaps: Array<readonly [number, number]>;
 }
 
 interface LabelBox {
@@ -175,7 +169,7 @@ function splitByGaps(a: Vec2, b: Vec2, len: number, cuts: ReadonlyArray<readonly
 
 export interface IsometricOptions {
   readonly labels?: readonly PipeLabel[];
-  /** The units lengths print in (the model's); absent, imperial. */
+  /** The units lengths and level heights print in (the model's); absent, imperial. */
   readonly units?: UnitSystem;
   /** Viewing azimuth quadrant (`"sw"` default, `"se"`, `"nw"`, `"ne"`). */
   readonly azimuth?: IsometricAzimuth;
@@ -237,7 +231,7 @@ export function layoutPipingIsometric(roots: readonly DiagramNode[], pipes: read
     const sortedLevels = [...opts.levels].sort((a, b) => a.elevationMm - b.elevationMm);
     for (const lvl of sortedLevels) {
       const datumY = P({ x: refX, y: refY, z: lvl.elevationMm }).y;
-      const elevText = `${lvl.name.toUpperCase()} (${formatElevationFtIn(lvl.elevationMm)})`;
+      const elevText = `${lvl.name.toUpperCase()} (${elevationText(lvl.elevationMm, opts.units)})`;
       items.push(
         { shape: "line", points: [round({ x: leftX, y: datumY }), round({ x: rightX, y: datumY })], weight: "thin", dashed: true, nodeId: "levels" },
         {
@@ -262,18 +256,17 @@ export function layoutPipingIsometric(roots: readonly DiagramNode[], pipes: read
     const len = Math.hypot(b.x - a.x, b.y - a.y);
     const id = `pipe:${p.elementId}`;
     refs[id] = { elementId: p.elementId, elementIds: [p.elementId], name: "pipe" };
-    segs.push({ pipe: p, a, b, da: isoDepth(p.a), db: isoDepth(p.b), len, id });
+    segs.push({ pipe: p, a, b, da: isoDepth(p.a), db: isoDepth(p.b), len, id, gaps: [] });
   }
 
   // Compute over/under crossing break gaps: the farther pipe breaks cleanly behind a nearer pipe.
-  const gaps: Array<Array<readonly [number, number]>> = segs.map(() => []);
   const samePoint3 = (u: { x: number; y: number; z: number }, v: { x: number; y: number; z: number }) =>
     Math.abs(u.x - v.x) < 10 && Math.abs(u.y - v.y) < 10 && Math.abs(u.z - v.z) < 10;
-  for (let i = 0; i < segs.length; i++) {
-    const si = segs[i]!;
+  for (const [i, si] of segs.entries()) {
     if (si.len < CROSS_GAP_MM * 2.5) continue;
     for (let j = i + 1; j < segs.length; j++) {
-      const sj = segs[j]!;
+      const sj = segs[j];
+      if (sj === undefined) break;
       if (sj.len < CROSS_GAP_MM * 2.5) continue;
       // Skip segments that share a 3D junction endpoint (they meet at a fitting, not an over/under crossing).
       if (samePoint3(si.pipe.a, sj.pipe.a) || samePoint3(si.pipe.a, sj.pipe.b) || samePoint3(si.pipe.b, sj.pipe.a) || samePoint3(si.pipe.b, sj.pipe.b)) continue;
@@ -284,18 +277,17 @@ export function layoutPipingIsometric(roots: readonly DiagramNode[], pipes: read
       if (Math.abs(depthI - depthJ) < 15) continue;
       if (depthI < depthJ) {
         const s = hit.t * si.len;
-        gaps[i]!.push([s - CROSS_GAP_MM, s + CROSS_GAP_MM]);
+        si.gaps.push([s - CROSS_GAP_MM, s + CROSS_GAP_MM]);
       } else {
         const s = hit.u * sj.len;
-        gaps[j]!.push([s - CROSS_GAP_MM, s + CROSS_GAP_MM]);
+        sj.gaps.push([s - CROSS_GAP_MM, s + CROSS_GAP_MM]);
       }
     }
   }
 
-  for (let i = 0; i < segs.length; i++) {
-    const s = segs[i]!;
+  for (const s of segs) {
     const look = pipeLook(s.pipe.systemKind);
-    for (const [pa, pb] of splitByGaps(s.a, s.b, s.len, gaps[i]!)) {
+    for (const [pa, pb] of splitByGaps(s.a, s.b, s.len, s.gaps)) {
       items.push({ shape: "line", points: [pa, pb], weight: look.weight, nodeId: s.id, ...(look.pattern === "dashed" ? { dashed: true } : {}) });
     }
   }
@@ -322,8 +314,9 @@ export function layoutPipingIsometric(roots: readonly DiagramNode[], pipes: read
   for (const j of junctions.values()) {
     if (j.legs.length < 2) continue;
     // Skip straight collinear couplings (two opposite legs along the same axis).
-    if (j.legs.length === 2) {
-      const dot = j.legs[0]!.dir.x * j.legs[1]!.dir.x + j.legs[0]!.dir.y * j.legs[1]!.dir.y;
+    const [first, second] = j.legs;
+    if (first && second && j.legs.length === 2) {
+      const dot = first.dir.x * second.dir.x + first.dir.y * second.dir.y;
       if (dot < -0.98) continue;
     }
     for (const leg of j.legs) {

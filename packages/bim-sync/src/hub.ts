@@ -1,5 +1,6 @@
 import {
   addedInterest,
+  branchAcceptsEdits,
   changesetInInterest,
   elementCount,
   elementKindTable,
@@ -9,6 +10,7 @@ import {
   KINDS_ADDON_OWNED_FEATURE,
   lowerForOlderPeer,
   lowerPipeJointForOlderPeer,
+  lowerWalkBehindForOlderPeer,
   partTypeProtocolFeatures,
   PIPES_ADDON_PRODUCTS_FEATURE,
   serverOnlyCommandRefusal,
@@ -19,13 +21,22 @@ import {
   type BranchRef,
   type BranchBase,
   type Changeset,
+  type Command,
   type ElementKindTable,
   type Interest,
   type ModelState,
   type PartTypeDefinition,
+  type PlayLeftOut,
+  type Revision,
+  timedWork,
+  writeModelSettings,
 } from "@permitzip/bim-kernel";
 import { activePackSet, modelPackSet, modelStatePackSet, withPackSet, type PackSet } from "@permitzip/bim-kernel/packs";
 import { agentOnBehalfOf } from "./agent-principal";
+import { Budget } from "./budget";
+import { GuestRoom } from "./guests/room";
+import type { GuestLink, GuestOut } from "./guests/protocol";
+import { ASKS_FEATURE, AskBook, MEETINGS_FEATURE, MeetingRoom, type MeetingActor } from "./meetings";
 import { messageErrorReply, readClientMessage, type ClientMessage, type Presence, type ServerMessage, type SessionReport } from "./protocol";
 import { peerHas, peerProtocol, PROTOCOL_FEATURES, serverProtocol, type Protocol } from "./protocol-version";
 import { CellHoldBoard } from "./schedules/cell-holds";
@@ -34,7 +45,7 @@ import { actorColor, type ActorRef, type ScheduleServerMessage } from "./schedul
 import { ScheduleSubscriptions, type ScheduleMetrics } from "./schedules/subscriptions";
 import type { Sequencer } from "./sequencer";
 import { StaleLeaseError, type CommitOutcome } from "./store";
-import { BRANCHES_DISCARD_CHANGES_FEATURE, BRANCHES_MERGE_INTO_FEATURE, BRANCHES_SESSIONS_FEATURE, BRANCHES_STATE_BROADCAST_FEATURE, BRANCHES_UNAVAILABLE, HISTORY_REVISION_READS_FEATURE, HISTORY_UNDO_READS_FEATURE, isBranchClientMessage } from "./branches/protocol";
+import { BRANCHES_DISCARD_CHANGES_FEATURE, BRANCHES_MERGE_INTO_FEATURE, MERGE_SELECTION_FEATURE, BRANCHES_SESSIONS_FEATURE, BRANCHES_STATE_BROADCAST_FEATURE, BRANCHES_UNAVAILABLE, HISTORY_REVISION_READS_FEATURE, HISTORY_UNDO_READS_FEATURE, isBranchClientMessage } from "./branches/protocol";
 import { BranchRefusal } from "./branches/registry";
 import { answerUndoHistory } from "./branches/undo-history";
 import type { PrincipalLineage } from "./authorization";
@@ -44,6 +55,8 @@ import { readOnlyWords } from "./lineages/rights";
 import { HISTORY_COVERAGE_READ_FEATURE } from "./branches/coverage";
 import { HISTORY_EDIT_PENDING, stateAtReadsThisCopy, type BranchService } from "./branches/service";
 import { commandPartDefinitions } from "./part-command-definitions";
+import { WalkDrivers } from "./walk-drivers";
+import { WALK_ROUND_QUIET_MS, WALKER_GONE_MS, WalkLeases } from "./walk-leases";
 import { MERGE_FEATURE, type MergeClientMessage, type MergeServerMessage } from "./merge/messages";
 import { QUANTITY_DELTA_FEATURE, type QuantityDeltaRequest, type QuantityDeltaServerMessage } from "./delta/messages";
 
@@ -52,6 +65,10 @@ export interface HubConnection {
   send(data: string): void;
   /** Optional file-backed host acknowledgement of this connection's precise committed revision. */
   readonly confirmSavedSnapshot?: (revision: number) => Promise<boolean>;
+  /** Bytes written and not yet taken by the network, where the host's socket can say. */
+  readonly waitingBytes?: () => number;
+  /** Give other sockets a turn on walk entry. Only for hosts that queue leave after all accepted messages. */
+  readonly yieldAfterWalkJoin?: boolean;
 }
 
 export interface HubMetrics {
@@ -82,6 +99,12 @@ export interface JoinTiming {
 
 /** A welcome longer than this goes out in parts of this size to a client that reads them. */
 export const WELCOME_PART_CHARS = 256 * 1024;
+/** Past this much unsent data, a connection is skipped for meeting notes the browser can send again. */
+const MEETING_BEHIND_BYTES = 1024 * 1024;
+/** What one person may say of a round, in characters: a whole one in several updates, and room for more around it. Each message costs something, however short. */
+const ROUND_TALK_AT_ONCE = 128 * 1024;
+const ROUND_TALK_PER_SECOND = 32 * 1024;
+const ROUND_TALK_EACH = 200;
 const JOIN_HISTORY = 50;
 const MAX_WELCOME_READS = 4;
 /** After a fresh copy runs out of reads (or a read fails), it is tried again after this delay, doubling up to the cap. */
@@ -103,7 +126,15 @@ export interface ConnectionPrincipal {
    * binds the connection to `agent:<userId>:<runId>` regardless of local CLI defaults).
    */
   readonly canonicalActor?: Actor;
+  /** The person's name from the host's own account record. Shown in meetings, where a claimed name could pass for somebody else. */
+  readonly displayName?: string;
   readonly canWrite: boolean;
+  /**
+   * Let in by the owner's link, without an account: `actorId` is an id the host made up for them and
+   * `displayName` what they typed. They get the walk, the meeting and the building to walk in, and
+   * nothing else on this hub (guests/protocol.ts).
+   */
+  readonly guest?: true;
   /**
    * Holds the model manager role: may change records only a manager may (a
    * catalog row marked `managedOnly`, such as the firm's and the project's
@@ -113,6 +144,8 @@ export interface ConnectionPrincipal {
   readonly canManage?: boolean;
   /** Only a host that verified this person's account may establish private-note origin. */
   readonly verifiedNoteAccountId?: string;
+  /** Set by a host that withholds private record notes from this connection. */
+  readonly privateNotesHidden?: true;
   /** Tell the editor its effective permissions for this copy. Defaults to on for role-aware hosts. */
   readonly reportWriteAccess?: boolean;
   /** Round 11 (W11): what the person holds on the copy this hub serves and every copy above it. Absent: a host that decides per model only. */
@@ -145,6 +178,8 @@ export type AuthorizeHello = (hello: Extract<ClientMessage, { type: "hello" }>) 
 export interface HubOptions {
   /** Only a durable authority that orders edits with membership changes supplies this reader. */
   readonly readSaveReceipt?: (connectionId: string, key: string, digest: string) => Promise<CommitOutcome | null>;
+  /** False turns voice off in meetings on this model. The server then hands out no voice key, and pages send no sound without one. */
+  readonly meetingVoice?: boolean;
   /** When set, every connection must pass this check before it can read or write. */
   readonly authorize?: AuthorizeHello;
   /** Another process took the model's lease: this hub must stop serving it. */
@@ -194,6 +229,16 @@ export class SyncHub {
   private readonly connections = new Map<string, HubConnection>();
   private readonly principals = new Map<string, ConnectionPrincipal>();
   private readonly walkers = new Set<string>();
+  /** How often each walking person may still point at a spot. */
+  private readonly pointing = new Map<string, Budget>();
+  private readonly drivers = new WalkDrivers();
+  /** Who runs which round of a game. */
+  private readonly rounds = new WalkLeases(WALK_ROUND_QUIET_MS);
+  /** When each walking member whose page can run a round was last heard, and the rounds members ran since one was here. */
+  private readonly membersWalk = new Map<string, number>();
+  private readonly memberRounds = new Set<string>();
+  /** How much each walking person may still say about a round, in characters. */
+  private readonly roundTalk = new Map<string, Budget>();
   private readonly presence = new Map<string, Presence>();
   /** Loaded areas per connection; absent means the whole model. */
   private readonly interests = new Map<string, Interest>();
@@ -223,6 +268,41 @@ export class SyncHub {
   /** Open schedules, evaluated over the whole model (null: this hub has no evaluator). */
   private readonly schedules: ScheduleSubscriptions | null;
   private readonly holds = new CellHoldBoard();
+  private readonly meeting = new MeetingRoom({
+    send: (id, message) => {
+      const conn = this.connections.get(id);
+      if (conn && this.principals.has(id)) this.sendTo(conn, message);
+      else this.guests.pass(id, message);
+    },
+    announce: (message) => {
+      this.broadcast(message, undefined, new Set(this.meetingReaders()));
+      for (const id of this.guests.ids()) this.guests.pass(id, message);
+    },
+    behind: (id) => ((this.connections.get(id) ?? this.guests.connection(id))?.waitingBytes?.() ?? 0) > MEETING_BEHIND_BYTES,
+    removed: (id) => {
+      if (this.guests.has(id)) this.link?.removed(id);
+    },
+    now: () => Date.now(),
+    voice: () => this.options.meetingVoice !== false,
+    moved: () => this.asks.show(),
+  });
+  private readonly asks: AskBook = new AskBook({
+    people: () => this.meeting.members(),
+    send: (id, event) => {
+      const conn = this.connections.get(id);
+      if (conn) this.sendTo(conn, { type: "meeting", event });
+    },
+    asSeenBy: (id, changeset) => {
+      const out = this.outgoing(id, changeset);
+      return out && this.unreadableOutgoing(id, changeset, out) === null ? out : null;
+    },
+    plan: (id, command, actor) => this.planAsk(id, command, actor),
+    now: () => Date.now(),
+  });
+  private readonly guests: GuestRoom;
+  private link: GuestLink | null = null;
+  /** Every connection that ever came in as a guest. Put out, it is still one: it never becomes a member's. */
+  private readonly guestLines = new WeakSet<HubConnection>();
   /** Who each connection said it is in its hello (names on cell holds). */
   private readonly actors = new Map<string, Actor>();
   /** Schedule messages waiting behind a connection's held changesets (one revision on screen). */
@@ -245,18 +325,35 @@ export class SyncHub {
     const served = [
       ...(options.readSaveReceipt ? [PROTOCOL_FEATURES.saveReceipts] : []),
       HISTORY_UNDO_READS_FEATURE,
+      MEETINGS_FEATURE,
+      ASKS_FEATURE,
       ...(options.branches ? [BRANCHES_SESSIONS_FEATURE, HISTORY_REVISION_READS_FEATURE, BRANCHES_STATE_BROADCAST_FEATURE, BRANCHES_DISCARD_CHANGES_FEATURE] : []),
       ...(options.branches?.servesCoverage() ? [HISTORY_COVERAGE_READ_FEATURE] : []),
-      ...(options.branches?.servesMergeInto() ? [BRANCHES_MERGE_INTO_FEATURE] : []),
+      ...(options.branches?.servesMergeInto() ? [BRANCHES_MERGE_INTO_FEATURE, MERGE_SELECTION_FEATURE] : []),
       ...(options.merge ? [MERGE_FEATURE] : []),
       ...(options.quantityDelta ? [QUANTITY_DELTA_FEATURE] : []),
       ...(options.lineages ? options.lineages.features() : []),
     ];
     this.protocol = served.length > 0 ? { ...base, features: [...new Set([...base.features, ...served])] } : base;
+    this.guests = new GuestRoom({
+      protocol: this.protocol,
+      head: () => sequencer.head(),
+      walk: (id, presence) => this.walk(id, presence),
+      meet: (id, act) => {
+        const actor = this.meetsAs(id);
+        if (actor) this.meeting.handle(id, actor, act);
+      },
+      meetingStatus: () => this.meeting.status(),
+      endsInMs: () => this.link?.endsInMs() ?? 0,
+      bytesOut: (length) => { this.metrics.bytesOut += length; },
+    });
     // A record upgrade that writes a gated shape runs only while this server and every connected peer read it.
     sequencer.setUpgradePolicy((feature) => this.everyoneReads(feature));
     // A branch closed or merged (here or, through the host, on another machine): every page that reads it hears once, in place.
-    options.branches?.onStateChange((branch) => this.announceBranchState(branch));
+    options.branches?.onStateChange((branch) => {
+      this.announceBranchState(branch);
+      if (!branchAcceptsEdits(branch.state)) this.link?.closed();
+    });
     this.schedules = options.schedules
       ? new ScheduleSubscriptions(options.schedules, (subscriber, revision, message) => this.deliverSchedule(subscriber, revision, message), {
           loadHead: () => sequencer.head(),
@@ -282,6 +379,7 @@ export class SyncHub {
       }
       // Schedules are evaluated here, on the server: a lost client broadcast (drill) does not skip them.
       this.schedules?.onCommit(changeset);
+      this.guests.copies.edited([...changeset.elements.map((el) => el.id), ...(changeset.removedIds ?? [])]);
       if (this.dropNext > 0) {
         // Fault injection for the R6 drill: the broadcast is lost; nothing else follows.
         this.dropNext -= 1;
@@ -290,6 +388,7 @@ export class SyncHub {
       }
       this.metrics.broadcasts += 1;
       this.broadcastChangeset(changeset);
+      this.asks.saved(changeset);
     });
     sequencer.onDurable((revision, committed) => {
       this.durable = Math.max(this.durable, revision);
@@ -313,6 +412,10 @@ export class SyncHub {
    * passes the principal here, and the hello is not authorized a second time.
    */
   join(conn: HubConnection, principal?: ConnectionPrincipal): void {
+    if (principal?.guest) {
+      this.guestLines.add(conn);
+      return this.guests.join(conn, principal);
+    }
     this.connections.set(conn.id, conn);
     if (principal) {
       this.principals.set(conn.id, principal);
@@ -320,6 +423,56 @@ export class SyncHub {
     } else if (!this.options.authorize) {
       this.principals.set(conn.id, { actorId: "*", canWrite: true });
     }
+  }
+
+  /**
+   * The owner opened a link on this model: make the building guests get.
+   * Kept, and following the edits, until `closeToGuests`, which ends this with an error if it wasn't made yet.
+   */
+  openToGuests(link: GuestLink): Promise<void> {
+    this.link = link;
+    return this.guests.copies.open(link.startViewId);
+  }
+
+  /** What stays out of the building guests get, as it is now. An error once no link is open. */
+  leftOutForGuests(): Promise<PlayLeftOut> {
+    return this.guests.copies.leftOut();
+  }
+
+  /** Whether the building guests have now is drawn from this mesh file, so their page may ask for it. */
+  namedForGuests(digest: string): Promise<boolean> {
+    return this.guests.copies.names(digest);
+  }
+
+  /** The link is over: everyone it let in is out of the walk and the meeting, and their copy goes. */
+  closeToGuests(why: GuestOut): void {
+    this.link = null;
+    for (const id of [...this.guests.ids()]) this.putOut(id, why);
+    this.guests.copies.close();
+  }
+
+  /** One guest is out of the walk and the meeting. The host closes their connection. */
+  putOut(connectionId: string, why: GuestOut): void {
+    if (!this.guests.has(connectionId)) return;
+    this.meeting.gone(connectionId, "removed");
+    this.stopWalking(connectionId);
+    this.pointing.delete(connectionId);
+    this.guests.putOut(connectionId, why);
+  }
+
+  /** The link lasts longer than its guests were told. */
+  guestsKept(): void {
+    this.guests.kept();
+  }
+
+  /** Whether someone who works on this model has it open, so guests aren't left to themselves. */
+  membersHere(): boolean {
+    return this.connections.size > 0;
+  }
+
+  /** Whether this connection has a place in the meeting now. */
+  inMeeting(connectionId: string): boolean {
+    return this.meeting.has(connectionId);
   }
 
   principalOf(connectionId: string): ConnectionPrincipal | null {
@@ -362,6 +515,7 @@ export class SyncHub {
     if (!conn) return;
     this.schedules?.closeAll(connectionId, "denied", reason);
     this.releaseHolds(connectionId);
+    this.meeting.gone(connectionId, "access");
     this.principals.delete(connectionId);
     this.sendTo(conn, { type: "denied", reason });
   }
@@ -377,9 +531,18 @@ export class SyncHub {
   }
 
   leave(conn: HubConnection): void {
+    if (this.guestLines.has(conn)) {
+      if (!this.guests.has(conn.id)) return;
+      this.meeting.gone(conn.id);
+      this.stopWalking(conn.id);
+      this.pointing.delete(conn.id);
+      this.guests.leave(conn.id);
+      return;
+    }
     this.connections.delete(conn.id);
     this.principals.delete(conn.id);
-    this.walkers.delete(conn.id);
+    this.stopWalking(conn.id);
+    this.pointing.delete(conn.id);
     this.presence.delete(conn.id);
     this.interests.delete(conn.id);
     this.peers.delete(conn.id);
@@ -390,8 +553,96 @@ export class SyncHub {
     this.schedules?.drop(conn.id);
     this.scheduleHeld.delete(conn.id);
     this.releaseHolds(conn.id);
+    this.meeting.gone(conn.id);
+    this.asks.gone(conn.id);
     this.actors.delete(conn.id);
     this.broadcast({ type: "left", connectionId: conn.id });
+  }
+
+  /** Out of the walk. Guests hear only of people in it, so to them this person is gone. Members hear that of a guest. */
+  private stopWalking(id: string): void {
+    this.drivers.leave(id);
+    this.rounds.leave(id);
+    this.roundTalk.delete(id);
+    if (this.membersWalk.delete(id) && this.membersWalk.size === 0) this.memberRounds.clear();
+    if (!this.walkers.delete(id)) return;
+    const left = { type: "left" as const, connectionId: id };
+    if (this.guests.has(id)) this.broadcast(left);
+    for (const to of this.guests.ids()) if (to !== id) this.guests.pass(to, left);
+  }
+
+  /** Where someone in the walk is, and what they do there. Everyone walking hears it; nobody else does, and nothing is written to the model. */
+  private walk(id: string, presence: Presence): void | Promise<void> {
+    const { activity, actor } = presence;
+    if (activity.kind !== "idle" || !activity.walk) return this.stopWalking(id);
+    const guest = this.guests.has(id);
+    if (actor.kind !== "human") return;
+    // A hub serves one model copy. Never replay a stale location in the
+    // welcome roster or send positions to ordinary editors and scripts.
+    const joining = !this.walkers.has(id);
+    if (joining) {
+      if (!guest) {
+        const idle: Presence = { actor, activity: { kind: "idle" } };
+        this.presence.set(id, idle);
+        this.broadcast({ type: "presence", presence: idle, connectionId: id }, id);
+      }
+      this.walkers.add(id);
+    }
+    if (!guest && peerHas(this.peers.get(id), PROTOCOL_FEATURES.walkRound)) this.membersWalk.set(id, Date.now());
+    const { states, ...walk } = activity.walk;
+    const told = states && this.drivers.admit(id, states);
+    const passed: Presence = told ? { actor, activity: { kind: "idle", walk: told.length > 0 ? { ...walk, states: told } : walk } } : presence;
+    const message = { type: "presence" as const, presence: this.pointsWithin(id, this.roundWithin(id, passed)), connectionId: id, ...(guest ? { guest: true as const } : {}) };
+    this.broadcast(message, id, this.walkers);
+    for (const to of this.guests.ids()) if (to !== id && this.walkers.has(to)) this.guests.pass(to, message);
+    // The first pose has gone out. Before the host drains this socket's
+    // remaining messages, let other ready sockets register too. Two Node
+    // check phases give I/O one poll even if this read ended the last poll.
+    if (!joining) return;
+    const conn = guest ? this.guests.connection(id) : this.connections.get(id);
+    if (conn?.yieldAfterWalkJoin && typeof setImmediate === "function") {
+      return new Promise<void>(resolve => { setImmediate(() => setImmediate(resolve)); });
+    }
+    return;
+  }
+
+  /** The same presence, without the spot it points at when this person points too often. Their walk goes on. */
+  private pointsWithin(id: string, presence: Presence): Presence {
+    const { activity } = presence;
+    if (activity.kind !== "idle" || !activity.walk?.point) return presence;
+    const now = Date.now();
+    let left = this.pointing.get(id);
+    if (!left) this.pointing.set(id, left = new Budget(3, 1, now));
+    if (left.take(now)) return presence;
+    const { point: _, ...walk } = activity.walk;
+    return { ...presence, activity: { ...activity, walk } };
+  }
+
+  /** The same presence, without what it says of a round someone else runs, or once this person said too much. Their walk goes on. */
+  private roundWithin(id: string, presence: Presence): Presence {
+    const { activity } = presence;
+    if (activity.kind !== "idle" || !activity.walk?.round) return presence;
+    const { round, ...walk } = activity.walk;
+    const now = Date.now();
+    let left = this.roundTalk.get(id);
+    if (!left) this.roundTalk.set(id, left = new Budget(ROUND_TALK_AT_ONCE, ROUND_TALK_PER_SECOND, now));
+    if (left.take(now, round.said.length + ROUND_TALK_EACH)) {
+      if (!round.runs) this.rounds.free(round.id, id, now);
+      if (!round.runs || this.runRound(round.id, id, now)) return presence;
+    }
+    return { ...presence, activity: { ...activity, walk } };
+  }
+
+  /** Whoever runs a round says how it stands. A guest gives way to a member, and never says it of a round a member ran while one is still in the walk. */
+  private runRound(round: string, id: string, now: number): boolean {
+    const guest = this.guests.has(id);
+    if (guest && this.memberRounds.has(round)) {
+      for (const heardAt of this.membersWalk.values()) if (now - heardAt < WALKER_GONE_MS) return false;
+      this.memberRounds.clear();
+    }
+    if (!this.rounds.hold(round, id, now, guest ? 0 : 1)) return false;
+    if (!guest) this.memberRounds.add(round);
+    return true;
   }
 
   /** Evaluate schedule commits received so far now instead of on the next tick (tests). */
@@ -400,10 +651,67 @@ export class SyncHub {
   }
 
   connectionCount(): number {
-    return this.connections.size;
+    return this.connections.size + this.guests.size;
+  }
+
+  /** How many people are in a meeting on this copy (0: none on). */
+  meetingPeople(): number {
+    return this.meeting.people();
+  }
+
+  /** Work out what a ready change would do. It is planned like a save, and nothing is saved. */
+  private async planAsk(id: string, command: Command, actor: Actor): Promise<Changeset | null> {
+    try {
+      const decision = await this.sequencer.propose({ idempotencyKey: `ask-${id}`, baseRevision: 0 as Revision, actor, command });
+      return decision.ok ? decision.changeset : null;
+    } catch (err) {
+      // The request itself is as it was: it is approved from the assistant's own preview.
+      console.error("[bim-sync] couldn't work out a change to show in the meeting", { id, err });
+      return null;
+    }
+  }
+
+  /** The app's own approval was answered: a request in the meeting that waited for it goes with it. */
+  approvalAnswered(approvalId: string, saved: boolean): void {
+    this.asks.answered(approvalId, saved);
+  }
+
+  /** The run of a person's assistant this connection is, and whose requests it hears: null for someone the server can't name. */
+  private assistantRun(connectionId: string, principal: ConnectionPrincipal): { readonly id: string; readonly hearer: string | null } | null {
+    const verified = principal.actorId !== "*";
+    const id = verified ? principal.actorId : this.actors.get(connectionId)?.id ?? "";
+    const person = agentOnBehalfOf(id);
+    return person === null ? null : { id, hearer: verified ? person : null };
+  }
+
+  /** Meetings are for people: a script or an agent on the same model hears nothing about them. */
+  private meetsAs(connectionId: string): MeetingActor | null {
+    const guest = this.guests.actorOf(connectionId);
+    if (guest) return { actorId: guest.id, name: guest.name, verified: false, manages: false, guest: true };
+    const principal = this.principals.get(connectionId);
+    const said = this.actors.get(connectionId);
+    if (!principal || !said || (effectiveActorKind(principal) ?? said.kind) !== "human") return null;
+    const verified = principal.actorId !== "*";
+    return {
+      actorId: verified ? principal.actorId : said.id,
+      name: principal.canonicalActor?.name ?? principal.displayName ?? (verified ? "Project member" : said.name),
+      verified,
+      manages: principal.canManage === true,
+    };
+  }
+
+  private *meetingReaders(): Generator<string> {
+    for (const id of this.connections.keys()) if (peerHas(this.peers.get(id), MEETINGS_FEATURE) && this.meetsAs(id)) yield id;
   }
 
   async handle(conn: HubConnection, raw: string): Promise<void> {
+    if (this.guestLines.has(conn)) {
+      await this.guests.handle(conn, raw).catch((err: unknown) => {
+        console.error("[bim-sync] a guest's request failed", { id: conn.id, err });
+        this.guests.unavailable(conn.id);
+      });
+      return;
+    }
     try {
       await this.dispatch(conn, raw);
     } catch (err) {
@@ -460,12 +768,12 @@ export class SyncHub {
         throw err;
       });
       const why = reply.type === "undo_history_result" ? this.unreadableHistory(conn.id, reply.changesets) : null;
-      this.sendTo(conn, why ? { type: "request_refused", requestId: msg.requestId, reason: why } : reply);
+      this.sendTo(conn, why ? { type: "request_refused", requestId: msg.requestId, reason: why } : this.historyFor(conn.id, reply));
       return;
     }
     if (isBranchClientMessage(msg)) {
       const branches = this.options.branches;
-      const reply = branches ? await branches.handle(msg, principal, (head) => this.visibleRevision(conn.id, head)) : { type: "request_refused" as const, requestId: msg.requestId, reason: BRANCHES_UNAVAILABLE };
+      const reply = branches ? await branches.handle(msg, { ...principal, current: () => this.principalOf(conn.id) }, (head) => this.visibleRevision(conn.id, head)) : { type: "request_refused" as const, requestId: msg.requestId, reason: BRANCHES_UNAVAILABLE };
       if (reply.type === "branch_rebase_result" && reply.status === "rebased") {
         await this.broadcastWelcome();
       }
@@ -480,7 +788,7 @@ export class SyncHub {
           : reply.type === "branch_base_result"
             ? this.unreadableRecords(conn.id, Object.values(reply.base.elements).filter((el) => el !== null)) // full-scan-ok: bounded to the ids asked for
             : null;
-      this.sendTo(conn, why ? { type: "request_refused", requestId: msg.requestId, reason: why } : reply);
+      this.sendTo(conn, why ? { type: "request_refused", requestId: msg.requestId, reason: why } : this.historyFor(conn.id, reply));
       return;
     }
     if (isLineageClientMessage(msg)) {
@@ -527,6 +835,7 @@ export class SyncHub {
         await this.sendWelcome(conn, authorizeStarted, { join: true });
         for (const [id, p] of this.presence) this.sendTo(conn, { type: "presence", presence: p, connectionId: id });
         for (const hold of this.holds.current(Date.now())) if (hold.connectionId !== conn.id) this.sendTo(conn, hold);
+        if (this.meeting.people() > 0 && peerHas(this.peers.get(conn.id), MEETINGS_FEATURE) && this.meetsAs(conn.id)) this.sendTo(conn, this.meeting.status());
         return;
       }
       case "read_save_receipt": {
@@ -576,12 +885,17 @@ export class SyncHub {
         this.origin.set(key, conn.id);
         let outcome;
         try {
-          const notManager = principal.canManage === false ? { managerRequired: true as const } : {};
+          const restrictions = {
+            ...(principal.canManage === false ? { managerRequired: true as const } : {}),
+            ...(principal.privateNotesHidden ? { privateNotesHidden: true as const } : {}),
+          };
           // A discard is decided on Main at this branch's start, read here, never sent by the client (#1335).
           const discard = request.command.type === "discard_branch_changes" ? await this.discardBase(request.command.ids) : {};
-          outcome = readOnlyReason
-            ? await this.sequencer.submit(request, { readOnlyReason, ...notManager, ...discard })
-            : await this.sequencer.submit(request, principal.verifiedNoteAccountId || principal.canManage === false || "branchBase" in discard ? { ...(principal.verifiedNoteAccountId ? { verifiedNoteAccountId: principal.verifiedNoteAccountId } : {}), ...notManager, ...discard } : undefined);
+          const context = {
+            ...restrictions, ...discard,
+            ...(readOnlyReason ? { readOnlyReason } : principal.verifiedNoteAccountId ? { verifiedNoteAccountId: principal.verifiedNoteAccountId } : {}),
+          };
+          outcome = await this.sequencer.submit(request, Object.keys(context).length ? context : undefined);
         } catch (err) {
           if (this.origin.get(key) === conn.id) this.origin.delete(key);
           // Not decided, not saved: say so plainly and let the client retry with the same key.
@@ -599,8 +913,11 @@ export class SyncHub {
         }
         if (this.origin.get(key) === conn.id) this.origin.delete(key);
         this.metrics.commitMs.push(performance.now() - started);
-        if (outcome.status === "committed") this.metrics.commits += 1;
-        else this.metrics.rejections += 1;
+        if (outcome.status === "committed") {
+          this.metrics.commits += 1;
+          const run = this.assistantRun(conn.id, principal);
+          if (run && "label" in request.command && request.command.label) this.asks.landed(run.id, run.hearer, request.command.label);
+        } else this.metrics.rejections += 1;
         let savedSnapshot = false;
         if (outcome.status === "committed" && this.wantsSavedSnapshot(conn)) {
           try { savedSnapshot = await conn.confirmSavedSnapshot?.(outcome.revision) ?? false; }
@@ -657,11 +974,12 @@ export class SyncHub {
         const prev = this.interests.get(conn.id);
         this.interests.set(conn.id, msg.interest);
         const added = prev ? addedInterest(prev, msg.interest) : null;
-        if (!added) return; // narrowing (or from the whole model): the client drops what it no longer needs
+        if (!added) return this.asks.refreshDrawings(conn.id); // The client already dropped what it no longer needs.
         const head = await this.sequencer.head();
         if (this.interests.get(conn.id) !== msg.interest || !this.principals.has(conn.id)) return;
         if (head.revision < this.observedHead || this.visibleRevision(conn.id, head.revision) < head.revision) {
           await this.sendWelcome(conn, performance.now());
+          if (this.interests.get(conn.id) === msg.interest) this.asks.refreshDrawings(conn.id);
           return;
         }
         const slice = this.lowerModelFor(conn.id, sliceModel(head, added));
@@ -674,6 +992,7 @@ export class SyncHub {
           elements: elementValues(slice.elements),
           connections: slice.connections,
         });
+        this.asks.refreshDrawings(conn.id);
         return;
       }
       case "presence": {
@@ -686,22 +1005,33 @@ export class SyncHub {
             return;
           }
         }
-        if (presence.activity.kind === "idle" && presence.activity.walk) {
-          if (presence.actor.kind !== "human") return;
-          // A hub serves one model copy. Never replay a stale location in the
-          // welcome roster or send positions to ordinary editors and scripts.
-          if (!this.walkers.has(conn.id)) {
-            const idle: Presence = { actor: presence.actor, activity: { kind: "idle" } };
-            this.presence.set(conn.id, idle);
-            this.broadcast({ type: "presence", presence: idle, connectionId: conn.id }, conn.id);
-            this.walkers.add(conn.id);
-          }
-          this.broadcast({ type: "presence", presence, connectionId: conn.id }, conn.id, this.walkers);
-          return;
-        }
-        this.walkers.delete(conn.id);
+        const turn = this.walk(conn.id, presence);
+        if (presence.activity.kind === "idle" && presence.activity.walk) return turn;
         this.presence.set(conn.id, presence);
         this.broadcast({ type: "presence", presence, connectionId: conn.id }, conn.id);
+        return;
+      }
+      case "meeting": {
+        const actor = this.meetsAs(conn.id);
+        if (actor && (msg.act.kind === "ask" || msg.act.kind === "withdraw")) {
+          const me = this.meeting.member(conn.id);
+          const refused = !me ? "You aren't in the meeting."
+            : me.guest || !principal.canWrite ? "You need to be able to edit this project to ask for a change."
+              : this.asks.act(me, msg.act);
+          if (refused) this.sendTo(conn, { type: "meeting", event: { kind: "refused", act: msg.act.kind, message: refused } });
+        } else if (actor && msg.act.kind !== "ask" && msg.act.kind !== "withdraw") this.meeting.handle(conn.id, actor, msg.act);
+        else this.sendTo(conn, { type: "meeting", event: { kind: "refused", act: msg.act.kind, message: "Meetings are for people signed in to this model." } });
+        return;
+      }
+      case "asks_listen":
+      case "ask_approval":
+      case "ask_report": {
+        const run = this.assistantRun(conn.id, principal);
+        if (!run) this.sendTo(conn, { type: "request_refused", requestId: msg.requestId, reason: "Only a person's own assistant can hear what they ask for." });
+        else {
+          const editor = principal.canWrite ? principal.canonicalActor ?? this.actors.get(conn.id) : undefined;
+          this.asks.handle(conn.id, run.id, run.hearer, msg, (answer) => this.sendTo(conn, answer), editor);
+        }
         return;
       }
       case "schedule_open":
@@ -736,9 +1066,13 @@ export class SyncHub {
     const peer = this.peers.get(connectionId);
     const readsBorders = peerHas(peer, PROTOCOL_FEATURES.documentsTitleBlockBorders);
     const unread = (def: PartTypeDefinition): string | null => (partTypeProtocolFeatures(def).some((f) => !peerHas(peer, f)) ? `This model has a part type (${def.typeName}) that this version of the app can't read. Reload the page to update the app, then open the model again` : null);
+    const readsFixedUnits = peerHas(peer, PROTOCOL_FEATURES.annotationDimensionFixedUnits);
     const readsCount = peerHas(peer, PROTOCOL_FEATURES.scheduleAutoCount);
     const readsLists = peerHas(peer, PROTOCOL_FEATURES.schedulesListFilters);
     for (const el of elements) {
+      if (!readsFixedUnits && el.kind === "drawing_item" && !el.deleted && el.dim?.style?.fixedUnits !== undefined) {
+        return "This model has a dimension that keeps its own units. Reload the page to update the app, then open the model again";
+      }
       if (!readsCount && el.kind === "view" && !el.deleted && el.props?.scheduleV2?.showAutoCount !== undefined) {
         return "This model sets the automatic Count column on a schedule. Reload the page to update the app, then open the model again";
       }
@@ -824,7 +1158,8 @@ export class SyncHub {
     const sliceStarted = performance.now();
     this.modelId = head.modelId;
     this.wirePacks = modelStatePackSet(head);
-    const model = this.lowerModelFor(conn.id, sliceModel(head, interest));
+    const records = elementCount(head.elements);
+    const model = timedWork("pick what a session may read", records, () => this.lowerModelFor(conn.id, sliceModel(head, interest)));
     const unreadable = this.unreadableRecords(conn.id, elementValues(model.elements));
     if (unreadable) return this.revoke(conn.id, unreadable);
     const serializeStarted = performance.now();
@@ -833,10 +1168,13 @@ export class SyncHub {
     const principal = this.principals.get(conn.id);
     const protocol = this.wantsSavedSnapshot(conn)
       ? { ...this.protocol, features: [...this.protocol.features, PROTOCOL_FEATURES.savedSnapshotReceipts] } : this.protocol;
-    const data = JSON.stringify({ type: "welcome", model, ...(interest ? { interest } : {}), durableRevision, protocol,
+    const welcome = { type: "welcome", model, ...(interest ? { interest } : {}), durableRevision, protocol,
       ...(principal?.canonicalActor ? { actor: principal.canonicalActor } : {}),
       ...visibleAccess(principal, this.peers.get(conn.id)),
-      ...(branch ? { branch } : {}) } satisfies ServerMessage);
+      ...(branch ? { branch } : {}) } satisfies ServerMessage;
+    const data = timedWork("write a whole model", records, () => JSON.stringify({
+      ...welcome, model: { ...model, settings: writeModelSettings(model.settings) },
+    }));
     const sent = performance.now();
     let sentLength = data.length;
     if (data.length > WELCOME_PART_CHARS && peerHas(this.peers.get(conn.id), PROTOCOL_FEATURES.welcomeParts)) {
@@ -878,6 +1216,7 @@ export class SyncHub {
     this.observedHead = head.revision;
     this.durable = this.sequencer.durableRevision(head.revision);
     this.schedules?.reset();
+    this.guests.copies.restart();
     for (const conn of this.connections.values()) {
       if (!this.principals.has(conn.id)) continue;
       await this.sendWelcome(conn, started);
@@ -1067,6 +1406,25 @@ export class SyncHub {
     }
   }
 
+  /** History returns whole records. Match the walk profile seen on join and live,
+   * without changing the stored history or the commands used for replay. */
+  private historyFor(connectionId: string, reply: ServerMessage): ServerMessage {
+    if (peerHas(this.peers.get(connectionId), PROTOCOL_FEATURES.viewsWalkBehind)) return reply;
+    const lower = lowerWalkBehindForOlderPeer;
+    const records = (elements: BranchBase["elements"]) => Object.fromEntries(
+      Object.entries(elements).map(([id, el]) => [id, el && lower(el)]),
+    );
+    if (reply.type === "state_at_result") return { ...reply, elements: records(reply.elements) };
+    if (reply.type === "branch_base_result") return { ...reply, base: { ...reply.base, elements: records(reply.base.elements) } };
+    if (reply.type !== "undo_history_result") return reply;
+    const changesets = reply.changesets.map((cs) => ({
+      ...cs,
+      elements: cs.elements.map(lower),
+      ...(cs.before ? { before: records(cs.before) } : {}),
+    }));
+    return { ...reply, changesets };
+  }
+
   /** Why this connection can't be sent these whole changesets (an `undo_history` answer), records and before-images both, or null. */
   private unreadableHistory(connectionId: string, changesets: readonly Changeset[]): string | null {
     for (const cs of changesets) {
@@ -1130,18 +1488,21 @@ export class SyncHub {
    * How one record is lowered for this connection, or null when it gets
    * records as stored: add-on kinds into their stored form (A9) and, for a
    * peer without `pipes:addon_products`, a pipe fitting's joint kept by end
-   * type back to its stored joint name (P10).
+   * type back to its stored joint name (P10). A page before the saved walk camera
+   * preference reads the body without startBehind; the authoritative record is untouched.
    */
   private olderPeerLowering(connectionId: string): { readonly set: PackSet; readonly lower: (el: BimElement) => BimElement } | null {
     const set = (this.modelId ? modelPackSet(this.modelId) : null) ?? activePackSet();
     const table = this.olderPeerTable(connectionId, set);
     const pipes = !peerHas(this.peers.get(connectionId), PIPES_ADDON_PRODUCTS_FEATURE);
-    if (!table && !pipes) return null;
+    const behind = !peerHas(this.peers.get(connectionId), PROTOCOL_FEATURES.viewsWalkBehind);
+    if (!table && !pipes && !behind) return null;
     return {
       set,
       lower: (el) => {
         const kinds = table ? lowerForOlderPeer(el, table) : el;
-        return pipes ? lowerPipeJointForOlderPeer(kinds) : kinds;
+        const joints = pipes ? lowerPipeJointForOlderPeer(kinds) : kinds;
+        return behind ? lowerWalkBehindForOlderPeer(joints) : joints;
       },
     };
   }

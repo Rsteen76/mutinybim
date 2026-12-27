@@ -4,6 +4,7 @@ import { disciplineCovers } from "../disciplines/registry";
 import { elementsOfKind, elementValues } from "../store";
 import { divergencesIn, submittalsIn } from "../submittals/records";
 import type { DivergenceElement, SubmittalElement } from "../submittals/types";
+import { gridCurveMiddle, gridCurveOf } from "../datums/grid-curve";
 import type { BimElement, Level, ModelState, Sheet, Vec2, ViewElement } from "../types";
 import { anchorOfRequirementId } from "./engine";
 import { drawingRefsOfRecord } from "./record-bedrock";
@@ -94,6 +95,7 @@ function elementPlanPoint(el: BimElement): Vec2 | null {
   if ("position" in el && el.position && typeof el.position.x === "number" && typeof el.position.y === "number") {
     return el.position;
   }
+  if (el.kind === "grid") return gridCurveMiddle(gridCurveOf(el));
   if ("start" in el && "end" in el && el.start && el.end) {
     return { x: (el.start.x + el.end.x) / 2, y: (el.start.y + el.end.y) / 2 };
   }
@@ -191,7 +193,7 @@ function viewMatchReason(view: ViewElement, el: BimElement, levels: readonly Lev
   if (sysId && Array.isArray(linkedSys) && linkedSys.includes(sysId)) return "linked_detail";
 
   // Schedules, diagrams, and pure detail views without explicit links are not geometric element views.
-  if (view.viewType === "schedule" || view.viewType === "detail" || view.viewType === "profile" || view.props?.diagram) {
+  if (view.viewType === "schedule" || view.viewType === "detail" || view.viewType === "profile" || view.viewType === "chart" || view.props?.diagram) {
     return null;
   }
 

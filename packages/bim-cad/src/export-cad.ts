@@ -1,5 +1,6 @@
 import {
   ACadVersion,
+  Arc,
   CadDocument,
   Circle,
   Color,
@@ -10,7 +11,6 @@ import {
   Line,
   LwPolyline,
   LwPolylineVertex,
-  TextEntity,
   UnitsType,
   XY,
   XYZ,
@@ -20,6 +20,7 @@ import {
   buildSheetSceneFor,
   buildViewScene,
   elementsOfKind,
+  gridArcOf,
   type ModelState,
   type Primitive,
   type SheetScene,
@@ -34,6 +35,7 @@ import {
   type ExportTargetOutput,
   type ExportUnit,
 } from "@permitzip/bim-kernel/formats";
+import { cadText } from "./cad-text";
 
 export type CadDwgVersion = "AC1015" | "AC1018" | "AC1024" | "AC1032";
 
@@ -263,6 +265,18 @@ function populateFrom3dScope(
     const oy = scene.centered ? originMm[1] : 0;
     const oz = scene.centered ? originMm[2] : 0;
     for (const grid of elementsOfKind(model.elements, "grid")) {
+      const arc = gridArcOf(grid);
+      if (arc) {
+        const center = new XYZ((arc.center.x - ox) * scale, (arc.center.y - oy) * scale, opts.mode === "2d" ? 0 : -oz * scale);
+        // A CAD arc always runs counter-clockwise from its start angle to its end angle.
+        const from = arc.sweep > 0 ? arc.startAngle : arc.startAngle + arc.sweep;
+        const curve = arc.full ? new Circle() : new Arc(center, arc.radiusMm * scale, turnFrom0(from), turnFrom0(from + Math.abs(arc.sweep)));
+        curve.center = center;
+        curve.radius = arc.radiusMm * scale;
+        addEntity(doc, curve, gridLayer);
+        edges += 1;
+        continue;
+      }
       const line = new Line();
       line.startPoint = new XYZ((grid.start.x - ox) * scale, (grid.start.y - oy) * scale, opts.mode === "2d" ? 0 : -oz * scale);
       line.endPoint = new XYZ((grid.end.x - ox) * scale, (grid.end.y - oy) * scale, opts.mode === "2d" ? 0 : -oz * scale);
@@ -272,6 +286,12 @@ function populateFrom3dScope(
   }
 
   return { entities: faces + edges, faces, edges, objects: scene.nodes.length, warnings: scene.warnings };
+}
+
+/** An angle as CAD files keep it: 0 up to a full turn, radians. */
+function turnFrom0(angle: number): number {
+  const turn = 2 * Math.PI;
+  return ((angle % turn) + turn) % turn;
 }
 
 function populateFromPrimitives(
@@ -350,13 +370,7 @@ function populateFromPrimitives(
       addEntity(doc, poly, layerAnno);
       lines += 1;
     } else if (prim.kind === "text" && prim.text.trim().length > 0) {
-      const at = mapPt(prim.at);
-      const txt = new TextEntity();
-      txt.value = prim.text;
-      txt.insertPoint = new XYZ(at.x, at.y, 0);
-      txt.height = Math.max(1e-3, prim.size * sizeScale);
-      if (prim.rotate) txt.rotation = (-prim.rotate * Math.PI) / 180;
-      addEntity(doc, txt, prim.tone === "halftone" || prim.tone === "screened" ? layerHalftone : layerAnno);
+      addEntity(doc, cadText(prim, mapPt, sizeScale), prim.tone === "halftone" || prim.tone === "screened" ? layerHalftone : layerAnno);
       texts += 1;
     }
   }

@@ -3,10 +3,11 @@ import { isRegistryIdShape } from "../ids";
 import { openingPosition } from "../model";
 import { geometricPlacementKind, type GeometricPlacement, type LinePlacement } from "../placement/geometric";
 import { pathEnd } from "../placement/geometric-math";
+import { carriedGridPath, gridArcOf } from "../datums/grid-curve";
 import { faceOf } from "../placement/line-face";
 import { elementsOfKind } from "../store";
 import { asElementId, DEFAULT_BEAM_DEPTH_MM, DEFAULT_BEAM_WIDTH_MM, KNOWN_COLUMN_MATERIALS, KNOWN_COMPONENT_CATEGORIES, KNOWN_LOCK_STATES, KNOWN_OPENING_TYPES, type Beam, type BimElement, type ElementCore, type ElementId, type LockState, type ParamValue, type Vec2 } from "../types";
-import { CLASSIFIED_KINDS, ELEMENT_CORE_KINDS, isClassifiedElement, isCoreElement, type ClassifiedElement, type ClassifiedKind, type CoreElement, type ElementCoreKind } from "./feature";
+import { CLASSIFIED_KINDS, ELEMENT_CORE_KINDS, isClassifiedElement, isCoreElement, isValuedElement, type ClassifiedElement, type ClassifiedKind, type CoreElement, type ElementCoreKind } from "./feature";
 
 /**
  * Tolerant readers for the building and structure kinds: every field this
@@ -181,6 +182,7 @@ export function elementCoreOf(el: BimElement): ElementCore {
     if (el.kind !== "part" && el.values !== undefined) out.values = el.values;
     return out;
   }
+  if (el.kind === "run_fitting") return el.values === undefined ? {} : { values: el.values };
   if (!isCoreElement(el)) return {};
   const out: { -readonly [K in keyof ElementCore]: ElementCore[K] } = {};
   if (el.classId !== undefined) out.classId = el.classId;
@@ -194,8 +196,7 @@ export function elementCoreOf(el: BimElement): ElementCore {
 
 /** An element's element-core value by parameter key (a part's are read through its type, `paramValue`). */
 export function elementValue(el: BimElement, key: string): ParamValue | undefined {
-  if (isCoreElement(el)) return el.values?.[key];
-  return isClassifiedElement(el) && el.kind !== "part" ? el.values?.[key] : undefined;
+  return isCoreElement(el) || isValuedElement(el) ? el.values?.[key] : undefined;
 }
 
 type Elements = Readonly<Record<string, BimElement>>;
@@ -266,8 +267,10 @@ export function elementPlacementOf(elements: Elements, el: BimElement): Placemen
       return view(r.placement, r.agrees);
     }
     case "grid": {
+      // An arc an older writer moved by its ends is still an arc.
+      const carried = stored?.kind === "path" && gridArcOf(el) ? carriedGridPath(el) : null;
       const r = lineFrom(levelId, el.start, el.end, 0, "center", stored);
-      return view(r.placement, r.agrees);
+      return carried && !r.agrees ? view(carried, false) : view(r.placement, r.agrees);
     }
     case "slab":
     case "room": {

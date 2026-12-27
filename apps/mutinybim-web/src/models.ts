@@ -19,12 +19,14 @@ import type { BigIntStats } from "node:fs";
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "./db";
-import { HostedMerges, type MergeRecords } from "./hosted-merges";
+import { HostedMerges, type BranchChecks, type MergeRecords } from "./hosted-merges";
 import { ModelFileBytes, writeParts } from "./model-file-bytes";
-import { canonicalJson, DEFAULT_SETTINGS, executeCommand, parseBranchModelId, type ModelState } from "@permitzip/bim-kernel";
+import { adoptStarterTemplate } from "./starter-template";
+import { canonicalJson, DEFAULT_SETTINGS, executeCommand, parseBranchModelId, timedWork, type ModelState } from "@permitzip/bim-kernel";
 import { lineageChain, lineageModelId, lineageRole, mergeTarget, type Lineage } from "@permitzip/bim-kernel/lineages";
 import { FIRST_PARTY_ADDONS } from "@permitzip/bim-first-party";
 import { copyOfShowcase, prepareShowcaseCopies, SHOWCASE_OUTLINE, starterOutlineOf, type StarterOutline } from "@permitzip/bim-first-party/seed";
+import type { SavedModelFile } from "@permitzip/bim-mcp";
 import { InMemoryBranchHost, type InMemoryHostSnapshot, type PrincipalLineage, type SyncHub } from "@permitzip/bim-sync";
 import { lineageRights, rightsOn, type LineageGrantRecord } from "@permitzip/bim-sync/lineages";
 
@@ -59,21 +61,25 @@ export function isStarterKind(value: string): value is StarterKind {
   return Object.hasOwn(STARTERS, value);
 }
 
+/** A "Start from" choice naming one of the person's own templates: this, then its model id. */
+export const TEMPLATE_START = "template:";
+
 export function starterModel(modelId: string, kind: StarterKind): ModelState {
   if (!isStarterKind(kind)) throw new Error("[mutinybim-web] that model starter is not registered");
   return STARTERS[kind].build(modelId);
 }
 
 /**
- * Build the sample template now, so the first model made from it is a copy
+ * Get the sample template ready, so the first model made from it is a copy
  * of a cached template rather than a full Showcase build that holds up every
- * other request. The server calls this before it listens. Returns the time
- * it took; a failure is logged and left to the first creation to report.
+ * other request: from `file`, where the image keeps one built ahead of time,
+ * else by building it now. The server calls this before it listens. Returns
+ * the time it took; a failure is logged and left to the first creation to report.
  */
-export function prepareStarterTemplates(): number {
+export function prepareStarterTemplates(file?: string): number {
   const started = performance.now();
   try {
-    prepareShowcaseCopies();
+    if (!file || !adoptStarterTemplate(file)) prepareShowcaseCopies();
   } catch (error) {
     console.error("[mutinybim-web] the sample starter could not be prepared; the first model made from it will try again", { error });
   }
@@ -295,7 +301,6 @@ interface WrittenFile {
 interface Open {
   readonly host: InMemoryBranchHost;
   readonly saver: Saver;
-  readonly stopSaving: () => void;
   copyShares: readonly CopyShare[];
   records: MergeRecords;
   readonly merges: HostedMerges | null;
@@ -314,11 +319,20 @@ export class ModelStore {
     private readonly onSaved: (modelId: string) => void = () => {},
     private readonly writeFileSafely?: ModelFileWriter,
     private readonly db?: Db,
+    /** False turns voice off in every project's meetings. */
+    private readonly meetingVoice = true,
+    /** How the checks of a branch run. Absent: in this process. */
+    private readonly checks?: BranchChecks,
   ) {}
 
   private file(modelId: string): string {
     if (!/^[a-z0-9-]{8,64}$/.test(modelId)) throw new Error(`[mutinybim-web] "${modelId}" is not a model id this app made`);
     return path.join(this.dir, `${modelId}.json`);
+  }
+
+  /** Where a model's last save is, and Main in it, for a process that reads it apart from the server. */
+  savedFile(modelId: string): SavedModelFile {
+    return { file: this.file(modelId), inside: ["host", "main", "head"] };
   }
 
   /** Writes a new model's first snapshot. */
@@ -329,7 +343,7 @@ export class ModelStore {
 
   private async load(modelId: string): Promise<{ readonly head: ModelState; readonly host: InMemoryHostSnapshot | null; readonly copyShares: readonly CopyShare[]; readonly records?: MergeRecords }> {
     const raw = await readFile(this.file(modelId), "utf8");
-    const parsed: unknown = JSON.parse(raw);
+    const parsed = timedWork("parse a saved model", undefined, (): unknown => JSON.parse(raw));
     if (isModelFile(parsed)) return { head: parsed.host.main.head, host: parsed.host, ...(parsed.mergeRecords ? { records: parsed.mergeRecords } : {}), copyShares: readCopyShares(parsed.privateCopyShares) };
     if (isModelState(parsed)) return { head: parsed, host: null, copyShares: [] };
     throw new Error(`[mutinybim-web] the saved file for model ${modelId} is not a model`);
@@ -426,15 +440,12 @@ export class ModelStore {
       });
       opened.saving = writing.then(() => {}, () => {});
       return writing;
-    }, records => { opened.records = records; }) : null;
+    }, records => { opened.records = records; }, this.checks) : null;
     // An edit is durable, and its author answered, once the write that holds it has landed (#519).
-    const host = await InMemoryBranchHost.start(saved.head, {}, merges?.bind ?? null, {
+    const host = await InMemoryBranchHost.start(saved.head, { meetingVoice: this.meetingVoice }, merges?.bind ?? null, {
       pullRules: () => opened.records.protection,
     }, saved.host ?? undefined, { save: () => saver.save() });
-    const stopSaving = host.onChange((what) => {
-      if (what === "records") void saver.save().catch(() => {});
-    });
-    const opened: Open = { host, saver, stopSaving, merges, records: saved.records ?? { sequence: 0, reviews: [] }, copyShares: saved.copyShares, saving: Promise.resolve(), bytes: new ModelFileBytes(), written: null };
+    const opened: Open = { host, saver, merges, records: saved.records ?? { sequence: 0, reviews: [] }, copyShares: saved.copyShares, saving: Promise.resolve(), bytes: new ModelFileBytes(), written: null };
     started.opened = opened;
     if (this.stopping) saver.stop("stopping");
     return opened;
@@ -467,7 +478,11 @@ export class ModelStore {
     return (branchId: string, userId: string) => {
       if (!rows.has(branchId)) return null;
       const links = lineageChain(id => rows.get(id)?.lineage, branchId);
-      const chain = links.map(({ lineage }) => rows.get(lineage.id)!);
+      const chain = links.map(({ lineage }) => {
+        const row = rows.get(lineage.id);
+        if (!row) throw new Error(`Copy ${lineage.id} is missing from this model's own list of copies.`);
+        return row;
+      });
       const rights = lineageRights({ userId, model: { read: true, edit: true }, chain, grants: opened.copyShares });
       const source = chain[0]?.lineage;
       // An open branch whose parent already merged goes where the parent went (re-parent on merge).
@@ -551,6 +566,12 @@ export class ModelStore {
     return parseBranchModelId(requested) ? null : opened.host.main.hub;
   }
 
+  /** The hub people may be on now. Null when this model or branch isn't open here, and nothing is opened for it. */
+  async openHub(modelId: string): Promise<SyncHub | null> {
+    const opened = await this.open.get(parseBranchModelId(modelId)?.baseModelId ?? modelId);
+    return (await opened?.host.ifOpen(modelId))?.hub ?? null;
+  }
+
   /** The branch may release only an exact revision present in the hosted saved snapshot. */
   async keepExactCopyRevision(baseModelId: string, modelId: string, revision: number): Promise<boolean> {
     const opened = await this.served(baseModelId);
@@ -600,7 +621,6 @@ export class ModelStore {
       this.open.delete(modelId);
       if (pending) {
         const opened = await pending;
-        opened.stopSaving();
         // A page still connected can no longer save: its edits are refused as not saved, and the file is not written again.
         opened.saver.stop("deleted");
         await opened.saver.idle();
