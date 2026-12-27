@@ -1,5 +1,5 @@
 import { beamDepthScale, beamTooSteepForSquareDepth, fineLengthText, paperLengthText, unitSystemOf, type BimElement } from "@permitzip/bim-kernel";
-import type { RuleContext, RuleDef } from "@permitzip/bim-lint";
+import type { RuleContext, RuleDef } from "@permitzip/bim-pack/runtime";
 import { beamDepthMm, memberSectionOf } from "./frame";
 import { beamTypeReadIssue, nameOf } from "./member-checks";
 
