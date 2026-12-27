@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { installFirstPartyAddOns } from "@permitzip/bim-first-party";
 import { extractModelAnalyticalBoundaries, type AnalyticalSurface, type ModelState, type Vec2 } from "@permitzip/bim-kernel";
 import { twoLevels, type Log } from "../../bim-kernel/__tests__/a13a-fixtures";
-import { compileModelToEpJson, evaluateAnalyticalDesignDaySpaces, extractThermalEnvelopeAndAssumptions } from "../src";
+import { compileModelToEpJson, evaluateAnalyticalDesignDaySpaces, extractThermalEnvelopeAndAssumptions, validateEpJsonDocument } from "../src";
 
 beforeAll(() => {
   installFirstPartyAddOns();
@@ -87,6 +87,8 @@ function read(model: ModelState, spaceId = "room0") {
   const roofs = boundaries.spaces.filter((s) => s.spaceId === spaceId).flatMap((s) => s.surfaces).filter((s) => s.category === "roof");
   const subs = roofs.flatMap((s) => s.subSurfaces);
   const compiled = compileModelToEpJson(model);
+  const checked = validateEpJsonDocument(compiled.epJson);
+  expect([...checked.errors, ...checked.warnings].filter((i) => i.code.startsWith("polygon_"))).toEqual([]);
   const zone = compiled.spaceToZoneName.get(roofs[0]!.spaceId!)!;
   const surfaces = compiled.epJson["BuildingSurface:Detailed"] as Record<string, { surface_type: string; zone_name: string }>;
   const written = Object.values((compiled.epJson["FenestrationSurface:Detailed"] ?? {}) as Record<string, { surface_type: string; building_surface_name: string; construction_name: string }>)
@@ -200,6 +202,13 @@ describe("a roof opening in the energy model", () => {
     const model = building([rect(4000, 4000, 7000, 6000)], part("sk", { x: 5500, y: 5000, w: 3100, d: 2100, values: GLASS }), { rooms });
     expect(read(model, "room0")).toMatchObject({ net: 48, subs: [["sk", "skylight", "fill", 2]] });
     expect(read(model, "room1")).toMatchObject({ net: 46, subs: [["sk", "skylight", "fill", 4]] });
+  });
+
+  it("isn't in a room it laps by a few millimetres, too narrow for EnergyPlus to take", () => {
+    const rooms = [rect(0, 0, 5000, 10_000), rect(5000, 0, 10_000, 10_000)];
+    const model = building([rect(4000, 4000, 5008, 6000)], part("sk", { x: 4504, y: 5000, w: 1108, d: 2100, values: GLASS }), { rooms });
+    expect(read(model, "room0")).toMatchObject({ net: 48, subs: [["sk", "skylight", "fill", 2]] });
+    expect(read(model, "room1")).toMatchObject({ net: 50, subs: [], roofed: [] });
   });
 
   it("stays roof over a ceiling, and opens where the ceiling is cut too", () => {
