@@ -1547,8 +1547,14 @@ function wallSourceProps(elements: Elements, host: BimElement | undefined, opts?
 
 /** The least of an opening left beside a stated part that is worth saying, as a share of the opening. An inch of clearance round a small curb leaves about a tenth. */
 const LEFT_BESIDE = 0.15;
-/** An opening's piece smaller than this is where two outlines meet, not part of the opening, mm². */
-const LEAST_PIECE_MM2 = 1000;
+/** An opening's piece narrower than this is where two outlines meet, not part of the opening, mm. An energy model drops corners under 10 mm apart. */
+const LEAST_PIECE_MM = 20;
+
+/** Whether a convex piece is wide enough to be part of an opening: its area over its longest reach. */
+function wideEnough(piece: readonly Vec2[]): boolean {
+  const reach = Math.max(...piece.flatMap((p, i) => piece.slice(i + 1).map((q) => Math.hypot(q.x - p.x, q.y - p.y))));
+  return Math.abs(signedArea(piece)) / reach > LEAST_PIECE_MM;
+}
 
 /** A convex piece as four corners or fewer, which is all an energy model's sub-surface takes: itself, a rectangle of its area, or strips. */
 function fourCornered(piece: readonly Vec2[], inside: (p: Vec2) => boolean): ReadonlyArray<readonly Vec2[]> {
@@ -1603,7 +1609,7 @@ function openTopFacets(
   const onFacet = (region: readonly (readonly Vec2[])[], { plan, pieces }: (typeof planes)[number]) => region.flatMap((piece) => {
     const cut = sharedPieces([piece], pieces);
     return areaMm2Of(cut) >= areaMm2Of([piece]) * (1 - 1e-6) && piece.every(inOrOn(plan)) ? [piece] : cut;
-  }).filter((piece) => areaMm2Of([piece]) > LEAST_PIECE_MM2);
+  }).filter(wideEnough);
 
   for (const hole of holes) {
     const inRoom = sharedPieces(hole.pieces, room);
@@ -1623,7 +1629,7 @@ function openTopFacets(
         const [x0, y0, z0] = facet.verticesMm[0] as Vec3;
         const [nx, ny, nz] = facet.normal;
         const key = `${facet.id}:sub:${sub.elementId}${sub.emptyHoleIndex === undefined ? "" : `:hole:${sub.emptyHoleIndex}`}`;
-        const quads = onFacet(region, p).flatMap((piece) => fourCornered(piece, inOrOn(p.plan)));
+        const quads = onFacet(region, p).flatMap((piece) => fourCornered(piece, inOrOn(p.plan))).filter(wideEnough);
         for (const quad of quads) {
           const ring = signedArea(quad) < 0 ? [...quad].reverse() : quad;
           const verticesMm = ring.map(({ x, y }): Vec3 => [x, y, z0 - (nx * (x - x0) + ny * (y - y0)) / nz]);
