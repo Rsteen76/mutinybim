@@ -5,7 +5,7 @@
  * An opening in a roof, in the energy model. What fills it decides:
  * - A part that states an SHGC is glass, and one that states only a U-value is
  *   opaque: a sub-surface of the roof, as a wall's window or door is.
- * - Nothing in it: default glass and a warning, as an empty wall opening is.
+ * - Nothing in it: roof and a warning, as an empty wall opening is wall.
  * - Anything else (a duct, a curb with no values): roof, as before, and one
  *   notice that says so.
  *
@@ -101,7 +101,7 @@ function read(model: ModelState, spaceId = "room0") {
     subs: subs.map((s) => [s.elementId, s.openingType, s.role, round2(s.grossAreaM2)]).sort(),
     roofed: roofs.flatMap((s) => s.roofedOpenings ?? []).map((o) => [o.elementId, o.reason, round2(o.areaM2)]),
     written: written.map((f) => [f.surface_type, f.construction_name]).sort(),
-    notices: compiled.warnings.filter((w) => /counted as roof|An opening in/.test(w)),
+    notices: compiled.warnings.filter((w) => /counted as roof|counts as the roof/.test(w)),
     solar: estimate.components.glazingSolarW,
     glazingLoss: estimate.heatingComponents.glazingW,
     roofLoss: estimate.heatingComponents.envelopeW,
@@ -147,14 +147,12 @@ describe("a roof opening in the energy model", () => {
     }
   });
 
-  it("is default glass with a warning when nothing is in it, and never reads the roof's own values as the glass's", () => {
-    const r = read(building([HOLE], undefined, { values: { "architecture.thermal_transmittance": 0.2 } }));
-    expect(r).toMatchObject({ net: 96, subs: [["roof", "opening", "open", 4]], roofed: [], wwr: 0 });
-    expect(r.written).toEqual([["Window", "Const_Window_Default"]]);
-    expect(r.table).toEqual(expect.arrayContaining([["Skylight", "Empty roof opening", 4, expect.any(Number)]]));
-    expect(r.table.find(([category]) => category === "Skylight")![3]).toBeGreaterThan(1);
-    expect(r.solar).toBeGreaterThan(0);
-    expect(r.notices).toEqual([expect.stringMatching(/An opening in roof over .* \(4 m²\) has nothing in it, so it is written as glass/)]);
+  it("stays roof when nothing is in it, as an empty hole in a wall is wall, and says so", () => {
+    const { roofed, notices, ...rest } = read(building([HOLE]));
+    const { roofed: _, notices: __, ...before } = plain();
+    expect(rest).toEqual(before);
+    expect(roofed).toEqual([["roof", "empty", 4]]);
+    expect(notices).toEqual([expect.stringMatching(/^Roof roof has 4 m² of opening with nothing in it, .* counts as the roof around it/)]);
   });
 
   it("reads a roof slab the same way, also with the opening over the room's middle", () => {
@@ -163,7 +161,7 @@ describe("a roof opening in the energy model", () => {
     const r = read(building([middle], part("sk", { x: 5000, y: 5000, w: 2100, values: GLASS }), { kind: "slab" }));
     expect(r).toMatchObject({ net: 96, subs: [["sk", "skylight", "fill", 4]], notices: [] });
     expect(r.table[0]).toEqual([uncut.table[0]![0], uncut.table[0]![1], 96, uncut.table[0]![3]]);
-    expect(read(building([middle], undefined, { kind: "slab" })).subs).toEqual([["roof", "opening", "open", 4]]);
+    expect(read(building([middle], undefined, { kind: "slab" })).roofed).toEqual([["roof", "empty", 4]]);
   });
 
   it("leaves a floor slab's opening alone", () => {
@@ -222,16 +220,15 @@ describe("a roof opening in the energy model", () => {
 
   describe("what counts as in the opening", () => {
     const roofed = (more: (m: Log) => void) => read(building([HOLE], more)).roofed;
-    const empty = (more: (m: Log) => void) => read(building([HOLE], more)).subs;
-    const EMPTY = [["roof", "opening", "open", 4]];
+    const EMPTY = [["roof", "empty", 4]];
 
     it.each([50, 600, 1200, 1900])("a %i mm riser anywhere in it, whatever share of it that is", (width) => {
       for (const [x, y] of [[2000, 2000], [1100, 1100], [2900, 1500]] as const) expect(roofed(riser("d", x, y, width))).toEqual([["d-s1", "unstated", 4]]);
     });
 
     it("not a riser beside it, or one that stops under the roof", () => {
-      expect(empty(riser("d", 3200, 2000, 600))).toEqual(EMPTY);
-      expect(empty(riser("d", 2000, 2000, 600, 500, UNDER))).toEqual(EMPTY);
+      expect(roofed(riser("d", 3200, 2000, 600))).toEqual(EMPTY);
+      expect(roofed(riser("d", 2000, 2000, 600, 500, UNDER))).toEqual(EMPTY);
     });
 
     it("a small part in it, a frame round it, and a wide unit that covers half of it", () => {
@@ -241,9 +238,9 @@ describe("a roof opening in the energy model", () => {
     });
 
     it("not a part whose corner reaches over its edge, one that hangs under it, or one far over it", () => {
-      expect(empty(part("x", { x: 3500, y: 3500, w: 1400 }))).toEqual(EMPTY);
-      expect(empty(part("x", { x: 2000, y: 2000, w: 600, from: 2000, to: 2600 }))).toEqual(EMPTY);
-      expect(empty(part("x", { x: 2000, y: 2000, w: 2100, from: TOP + 2000, to: TOP + 2500 }))).toEqual(EMPTY);
+      expect(roofed(part("x", { x: 3500, y: 3500, w: 1400 }))).toEqual(EMPTY);
+      expect(roofed(part("x", { x: 2000, y: 2000, w: 600, from: 2000, to: 2600 }))).toEqual(EMPTY);
+      expect(roofed(part("x", { x: 2000, y: 2000, w: 2100, from: TOP + 2000, to: TOP + 2500 }))).toEqual(EMPTY);
     });
 
     it("the unit on a frame round it, whose values are then the opening's", () => {

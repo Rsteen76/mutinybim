@@ -37,8 +37,6 @@ export interface RoofHoleFill {
 /** One opening drawn in a roof or a roof slab. */
 export interface RoofHole {
   readonly hostId: ElementId;
-  /** Its place in the host's list of openings. */
-  readonly index: number;
   readonly ring: Ring;
   /** The opening as convex pieces. */
   readonly pieces: readonly Ring[];
@@ -69,7 +67,7 @@ function holesOf(model: Pick<ModelState, "elements">): RoofHole[] {
     const rings = inspectPlanRings(el);
     const row = surfaceFaceRow(el.kind);
     if (!row || !rings || rings.holes.length === 0 || (el.kind === "slab" && !isRoofSlab(model.elements, el))) continue;
-    rings.holes.forEach((ring, index) => {
+    rings.holes.forEach((ring) => {
       const pieces = convexPiecesOf(ring);
       const largest = [...pieces].sort((a, b) => Math.abs(signedPolygonArea(b)) - Math.abs(signedPolygonArea(a)))[0];
       const middle = largest && polygonAreaAndCentroid(largest).centroid;
@@ -77,7 +75,7 @@ function holesOf(model: Pick<ModelState, "elements">): RoofHole[] {
       const faces = [...ring, middle].flatMap((p) => row.faceAt(el, model.elements, p) ?? []);
       if (faces.length === 0) return;
       out.push({
-        hostId: el.id, index, ring, pieces, areaMm2: areaOf(pieces), middle,
+        hostId: el.id, ring, pieces, areaMm2: areaOf(pieces), middle,
         undersideMm: Math.min(...faces.map((f) => f.underside)), topMm: Math.max(...faces.map((f) => f.top)),
       });
     });

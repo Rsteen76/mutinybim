@@ -7,7 +7,7 @@
  * - A part that states only a U-value is an insulated hatch: opaque.
  * - A part or run that states neither is counted as the roof around it. The
  *   compiled energy model says so once for each.
- * - Nothing in it: default glass, with a warning, as an empty wall opening is.
+ * - Nothing in it: roof too, with a warning, as an empty wall opening is wall.
  *
  * The opening's area is the glass area. The parts here state the values on
  * their types. `building.spaceBoundaries` reads the result back: read `part`,
@@ -69,8 +69,8 @@ export default defineScript({
     ctx.report("Roof openings in the energy model", {
       roofGrossM2: roofs.reduce((sum, s) => sum + s.grossAreaM2, 0),
       roofNetM2: roofs.reduce((sum, s) => sum + s.netAreaM2, 0),
-      openings: roofs.flatMap((s) => s.subSurfaces).map((o) => ({ in: o.emptyHoleIndex === undefined ? name(o.elementId) : "nothing", as: o.openingType, areaM2: o.grossAreaM2, u: o.uValue.parsedNumericSi ?? null, shgc: o.shgc.parsedNumericSi ?? null })),
-      countedAsRoof: roofs.flatMap((s) => s.roofedOpenings ?? []).map((o) => ({ in: name(o.elementId), why: o.reason, areaM2: o.areaM2 })),
+      openings: roofs.flatMap((s) => s.subSurfaces).map((o) => ({ in: name(o.elementId), as: o.openingType, areaM2: o.grossAreaM2, u: o.uValue.parsedNumericSi ?? null, shgc: o.shgc.parsedNumericSi ?? null })),
+      countedAsRoof: roofs.flatMap((s) => s.roofedOpenings ?? []).map((o) => ({ in: o.reason === "empty" ? "nothing" : name(o.elementId), why: o.reason, areaM2: o.areaM2 })),
       envelope: envelope.assemblies.filter((a) => ["Roof", "Skylight", "Exterior Door"].includes(String(a.category))).map((a) => ({ category: a.category, assembly: a.assemblyName, netAreaM2: a.netAreaM2, uIp: a.uValueIp })),
     });
     ctx.label("Read a skylight, a hatch, a duct and an empty roof opening in the energy model");
