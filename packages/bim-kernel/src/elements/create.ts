@@ -27,8 +27,8 @@ import { elementsOfKind } from "../store";
 import { MARK_MAX_LENGTH, asElementId, type BimElement, type Beam, type Column, type Component, type ElementId, type ElementTypeElement, type GridLine, type Level, type Opening, type ParamValue, type Partition, type SectionPoint, type Slab, type Vec2, type Wall } from "../types";
 import { ELEMENTS_CREATE_FEATURE, ELEMENTS_CREATE_LONG_VALUES_FEATURE, ELEMENTS_CREATE_POLYLINE_FEATURE, GRIDS_ARC_FEATURE } from "./create-feature";
 import { PARAM_TEXT_DEFAULT_MAX, PARAM_TEXT_LONG_MAX } from "../text-limits";
-import { BEAMS_DEPTH_SQUARE_FEATURE, BEAM_DEPTH_MEASURES } from "./beam-depth";
-import { SQUARE_DEPTH_OLDER_PEER } from "./beam-depth-gate";
+import { BEAM_DEPTH_MEASURES } from "./beam-depth";
+import { refuseSquareDepthForOlderPeer } from "./beam-depth-gate";
 import { ELEMENT_TYPES_FEATURE, isCoreElement, peerReads, type CoreElement } from "./feature";
 import { elementTypeSize, starterElementType, starterTypeRecord } from "./starter-types";
 import { componentHeightRefusal, keepsOwnHeight, roundedComponentHeightMm } from "./component-box";
@@ -505,7 +505,6 @@ function draw(d: Draft, id: string, level: Level, input: Common, placement: Draw
   if (input.sectionHole !== undefined && (input.sectionOutline === undefined || (input.kind !== "beam" && input.kind !== "column"))) refuse("invalid_value", `A section void goes with a beam's or column's own section outline: give sectionOutline with it, on a beam or a column`, [eid]);
   if (input.sectionOutline !== undefined && input.kind !== "beam" && input.kind !== "column") refuse("invalid_value", `Only a beam or a column takes a section outline; leave sectionOutline out of ${article(words(input.kind)).toLowerCase()}`, [eid]);
   if (input.depthMeasured !== undefined && input.kind !== "beam") refuse("invalid_value", `Only a beam's depth can be measured square to it or vertically; leave depthMeasured out of ${article(words(input.kind)).toLowerCase()}`, [eid]);
-  if (input.depthMeasured === "square" && !peerReads(BEAMS_DEPTH_SQUARE_FEATURE)) refuse("invalid_value", SQUARE_DEPTH_OLDER_PEER, [eid]);
   const type = typeFor(d, input.typeId, input.kind);
   if (input.classId !== undefined) checkClassId(input.classId, input.kind);
   const base = { id: eid, version: 0, authoredRev: {} };
@@ -577,9 +576,10 @@ function draw(d: Draft, id: string, level: Level, input: Common, placement: Draw
           ...(outline ? { widthMm: outline.widthMm, depthMm: outline.depthMm, sectionOutline: outline.points, ...(outline.hole ? { sectionHole: outline.hole } : {}) } : {}),
           ...(!outline && size.widthMm !== undefined ? { widthMm: size.widthMm } : {}),
           ...(!outline && size.depthMm !== undefined ? { depthMm: size.depthMm } : {}),
-          ...(input.depthMeasured === "square" ? { depthMeasured: "square" } : {}),
+          ...(input.depthMeasured !== undefined ? { depthMeasured: input.depthMeasured } : {}),
           placement: p,
         };
+        refuseSquareDepthForOlderPeer(beam);
         el = finished(beam, level);
         break;
       }

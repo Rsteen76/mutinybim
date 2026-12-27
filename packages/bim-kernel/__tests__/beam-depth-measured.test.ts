@@ -4,7 +4,7 @@
  * `Beam.depthMeasured`: how it is drawn, set, cleared and kept by the edits that change a beam, who may store it, and
  * what happens as a beam nears plumb.
  */
-import { BEAMS_DEPTH_SQUARE_FEATURE, beamDepthScale, beamVerticalDepthMm, type Beam } from "../src";
+import { BEAMS_DEPTH_SQUARE_FEATURE, beamDepthScale, beamVerticalDepthMm, executeCommand, withUpgradePolicy, type Beam, type Command } from "../src";
 import { ALL, twoLevels, type Log, type Policy } from "./a13a-fixtures";
 
 const OLDER: Policy = (feature) => feature !== BEAMS_DEPTH_SQUARE_FEATURE;
@@ -19,14 +19,13 @@ const beamOf = (m: Log, id = "r"): Beam => {
 };
 
 describe("a beam's depth, square to it or vertical", () => {
-  it("is vertical unless it says otherwise, and a beam that says vertical stores nothing", () => {
+  it("is vertical unless it says otherwise, and keeps whether it said so", () => {
     const m = twoLevels("depth-default");
     m.ok(rafter);
     m.ok({ ...rafter, elementId: "v", depthMeasured: "vertical" });
-    for (const id of ["r", "v"]) {
-      expect(beamOf(m, id)).not.toHaveProperty("depthMeasured");
-      expect(beamDepthScale(beamOf(m, id))).toBe(1);
-    }
+    expect(beamOf(m)).not.toHaveProperty("depthMeasured");
+    expect(beamOf(m, "v").depthMeasured).toBe("vertical");
+    for (const id of ["r", "v"]) expect(beamDepthScale(beamOf(m, id))).toBe(1);
   });
 
   it("is deeper vertically by the slope, and never on a level or curved beam", () => {
@@ -58,7 +57,7 @@ describe("a beam's depth, square to it or vertical", () => {
     expect(beamOf(m)).toMatchObject({ depthMeasured: "square", depthMm: 235 });
     expect(beamOf(m, "r2").depthMeasured).toBe("square");
     const { revision } = m.ok({ type: "set_beam_depth", elementIds: ["r"], measured: "vertical" });
-    expect(beamOf(m)).not.toHaveProperty("depthMeasured");
+    expect(beamOf(m).depthMeasured).toBe("vertical");
     m.ok({ type: "undo", revision });
     expect(beamOf(m).depthMeasured).toBe("square");
   });
@@ -79,8 +78,7 @@ describe("set_beam_depth", () => {
     m.ok({ type: "set_beam_depth", elementIds: ["r"], depthMm: 235 });
     expect(beamOf(m)).toMatchObject({ depthMeasured: "square", depthMm: 235 });
     m.ok({ type: "set_beam_depth", elementIds: ["r"], measured: "vertical", depthMm: 301.25 });
-    expect(beamOf(m)).toMatchObject({ depthMm: 301.25 });
-    expect(beamOf(m)).not.toHaveProperty("depthMeasured");
+    expect(beamOf(m)).toMatchObject({ depthMeasured: "vertical", depthMm: 301.25 });
   });
 
   it("refuses in words what it can't change", () => {
@@ -133,7 +131,25 @@ describe("with an older app or server", () => {
     const m = twoLevels("depth-older");
     expect(m.refused({ ...rafter, depthMeasured: "square" }, OLDER)).toMatch(/older version that would draw a sloped beam too shallow/);
     m.ok({ ...rafter, depthMeasured: "vertical" }, OLDER);
-    expect(m.refused({ type: "set_beam_depth", elementIds: ["r"], measured: "square" }, OLDER)).toMatch(/older version/);
+    expect(beamOf(m).depthMeasured).toBe("vertical");
+  });
+
+  it("stores a level beam's square depth, which looks the same to an older app, until it slopes", () => {
+    const m = twoLevels("depth-older-level");
+    m.ok({ ...rafter, endOffsetMm: 0, depthMeasured: "square" }, OLDER);
+    expect(beamOf(m).depthMeasured).toBe("square");
+  });
+
+  it("says the server can't run set_beam_depth when it is the older one, and lets it through beside an older app", () => {
+    const m = twoLevels("depth-older-command");
+    m.ok(rafter);
+    const run = (command: object, writer: Policy) => withUpgradePolicy(OLDER, () => executeCommand(m.head, { type: "set_beam_depth", elementIds: ["r"], ...command } as Command), writer);
+    const words = (r: ReturnType<typeof run>) => (r.ok ? "" : r.error.message);
+    // The page asks what the server reads. The server asks what every app reads, and knows the one that wrote the edit.
+    for (const command of [{ depthMm: 300 }, { measured: "square" }]) expect(words(run(command, OLDER))).toMatch(/the model server is an older version without this command/);
+    expect(run({ depthMm: 300 }, ALL)).toMatchObject({ ok: true });
+    expect(run({ measured: "vertical" }, ALL)).toMatchObject({ ok: true });
+    expect(words(run({ measured: "square" }, ALL))).toMatch(/would draw a sloped beam too shallow.*or measure the depth vertically/);
   });
 
   it("doesn't lose the field when an older app moves, places, retypes or copies the beam", () => {

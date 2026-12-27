@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import {
+import { BEAMS_DEPTH_SQUARE_FEATURE,
   canonicalJson, dist3, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, KINDS_ADDON_SHAPES_FEATURE,
   lineHostTopMm, lineLengthsMm, readModelSnapshot, validateModel, type ModelState,
 } from "@permitzip/bim-kernel";
@@ -46,7 +46,7 @@ async function flight(reverseBeam = false, reverseDatum = false) {
       ctx.label("Place two stringers and their support datums");
     },
   });
-  const slice = sliceModel(m.head, script.manifest.reads, [], [ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, KINDS_ADDON_SHAPES_FEATURE]);
+  const slice = sliceModel(m.head, script.manifest.reads, [], [BEAMS_DEPTH_SQUARE_FEATURE, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, KINDS_ADDON_SHAPES_FEATURE]);
   const out = await runScript(script, { slice, values: {}, scriptHash: "stringer-supports" });
   if (out.kind !== "edits") throw new Error("Expected stringer edits");
   for (const batch of out.batches) m.ok(batch);

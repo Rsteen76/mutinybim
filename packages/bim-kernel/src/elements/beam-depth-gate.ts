@@ -1,9 +1,22 @@
 import { refuse, registerEditHook } from "../command-core";
-import { beamTooSteepForSquareDepth } from "./beam-depth";
-import { coreElementName, decidingUndo } from "./feature";
+import type { Beam } from "../types";
+import { BEAMS_DEPTH_SQUARE_FEATURE, beamDepthScale, beamTooSteepForSquareDepth } from "./beam-depth";
+import { writerReads } from "../schema-version/registry";
+import { coreElementName, decidingUndo, peerReads } from "./feature";
 
-/** Why a square depth can't be stored while an older app or server would read the beam. */
-export const SQUARE_DEPTH_OLDER_PEER = "This beam's depth can't be measured square to it yet: the model server, or another app open on this model, is an older version that would draw a sloped beam too shallow. Update it, then try again";
+/**
+ * Refuse a sloped beam said to be square to its depth while an older app or server would read it. A level one looks the
+ * same either way, so it is stored: new beams say square, and one older app must not stop everyone drawing beams.
+ */
+export function refuseSquareDepthForOlderPeer(beam: Beam): void {
+  if (beamDepthScale(beam) === 1 || peerReads(BEAMS_DEPTH_SQUARE_FEATURE)) return;
+  refuse("invalid_value", "This beam's depth can't be measured square to it yet: the model server, or another app open on this model, is an older version that would draw a sloped beam too shallow. Update it, then try again, or measure the depth vertically", [beam.id]);
+}
+
+/** `set_beam_depth` itself is as new as the field: an older server can't run it. An older app open on the model can still draw what it stores. */
+export function refuseBeamDepthOnOlderServer(): void {
+  if (!writerReads(BEAMS_DEPTH_SQUARE_FEATURE)) refuse("invalid_value", "This beam's depth can't be changed this way yet: the model server is an older version without this command. Update it, then try again");
+}
 
 /**
  * However an edit gets there (drawn, placed again, an end raised, the depth's measure changed), a beam whose depth

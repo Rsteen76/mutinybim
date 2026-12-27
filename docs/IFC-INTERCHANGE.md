@@ -51,5 +51,7 @@ Known limits:
   Another program that reads only the profile sees the taller one.
 - A sloped steel, precast or outlined beam stays on the linked model when the
   file is read back, as it did before.
+- A sloped beam said to be `vertical` comes back with the same body and size, but
+  not the word, so `struct.beam_depth_measure` can ask about it again.
 - A square depth stops at 45°. The vertical depth grows without limit as a beam
   nears plumb, so a steeper one is refused: draw it as a brace or a column.

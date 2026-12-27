@@ -10,7 +10,7 @@
  * Fails on the code before it: there was no kit function, and the only edit
  * that reached `struct.section` left the member drawn at its old size.
  */
-import { measureElement, planGraphicsContext, planGraphicsOf, sectionProperties, DEFAULT_SETTINGS, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, executeCommand, WALLS_TOP_CONSTRAINT_FEATURE, withUpgradePolicy, type Beam, type Column, type ModelState, type Revision } from "@permitzip/bim-kernel";
+import { BEAMS_DEPTH_SQUARE_FEATURE, measureElement, planGraphicsContext, planGraphicsOf, sectionProperties, DEFAULT_SETTINGS, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, executeCommand, WALLS_TOP_CONSTRAINT_FEATURE, withUpgradePolicy, type Beam, type Column, type ModelState, type Revision } from "@permitzip/bim-kernel";
 import { installFirstPartyAddOns } from "@permitzip/bim-first-party";
 import { building, defineScript, runScript, sliceModel, units, type ScriptContext, type WideFlangeSpec } from "../src";
 
@@ -20,7 +20,7 @@ const empty = (): ModelState => ({ modelId: "script-set-section", revision: 0 as
 
 async function run(body: (ctx: ScriptContext) => void, start = empty()): Promise<ModelState> {
   const script = defineScript({ kind: "layout", reads: { all: true }, parameters: {}, run: body });
-  const out = await runScript(script, { slice: sliceModel(start, script.manifest.reads, [], [ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, WALLS_TOP_CONSTRAINT_FEATURE]), values: {}, scriptHash: "sha256:set-section-test" });
+  const out = await runScript(script, { slice: sliceModel(start, script.manifest.reads, [], [BEAMS_DEPTH_SQUARE_FEATURE, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, WALLS_TOP_CONSTRAINT_FEATURE]), values: {}, scriptHash: "sha256:set-section-test" });
   if (out.kind !== "edits") throw new Error(`expected edits, got ${out.kind}`);
   let model = start;
   withUpgradePolicy(
@@ -39,7 +39,7 @@ async function run(body: (ctx: ScriptContext) => void, start = empty()): Promise
 async function refusal(body: (ctx: ScriptContext) => void, start: ModelState): Promise<string> {
   const script = defineScript({ kind: "layout", reads: { all: true }, parameters: {}, run: body });
   try {
-    const out = await runScript(script, { slice: sliceModel(start, script.manifest.reads, [], [ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, WALLS_TOP_CONSTRAINT_FEATURE]), values: {}, scriptHash: "sha256:set-section-refusal" });
+    const out = await runScript(script, { slice: sliceModel(start, script.manifest.reads, [], [BEAMS_DEPTH_SQUARE_FEATURE, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, WALLS_TOP_CONSTRAINT_FEATURE]), values: {}, scriptHash: "sha256:set-section-refusal" });
     return `no refusal: ${out.kind}`;
   } catch (e) {
     return (e as Error).message;
@@ -99,7 +99,7 @@ describe("building.setSection re-sections a member in place", () => {
     const cuts = planGraphicsOf(post, ctx)?.flatMap((g) => g.form === "polyline" && g.pen === "cut" ? [sectionProperties(g.points).areaMm2] : []);
     expect(cuts?.[0]).toBeCloseTo(20000, 5);
     expect(cuts?.[1]).toBeCloseTo(9600, 5);
-    for (const [id, volume] of [["post", 0.0312], ["tube", 0.0624]] as const) {
+    for (const [id, volume] of [["post", 0.0312], ["tube", 0.0104 * Math.hypot(6, 1)]] as const) {
       const quantities = measureElement(model.elements, model.elements[id]!)?.values;
       expect(quantities?.["qto.volume"]).toBeCloseTo(volume, 7);
       expect(quantities?.["qto.mass"]).toBeUndefined();

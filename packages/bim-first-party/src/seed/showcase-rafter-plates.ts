@@ -13,6 +13,9 @@ import { SHOWCASE_CEILING_LEVEL } from "./branch-merge-into-showcase";
  * at its inner edge. That is a joint, and `struct.bearing_length` has nothing to report. Raise a rafter clear of the
  * plate, or lower the studs away from it, and it does.
  *
+ * Each rafter's depth is measured square to it, the 11 1/4 in. a 2x12 is sold as, so the section cuts it 11 7/8 in. deep
+ * straight down.
+ *
  * The rafters are drawn without a birdsmouth. No check here covers that cut, the uplift tie or the plate's crushing.
  *
  * Synthetic, in its own group, shown only on S-535.
@@ -34,8 +37,9 @@ const LOW_PLATE_IN = 96;
 const HIGH_PLATE_IN = LOW_PLATE_IN + HIGH_FACE_IN * SLOPE;
 const PLATE_IN = 1.5;
 const WALL_IN = 3.5;
-/** A 2x12's 11 1/4 in., measured straight down. */
-const RAFTER_IN = 11.25 * Math.hypot(1, SLOPE);
+/** A 2x12, square to it, and what that measures straight down on this slope: where its top line runs above its underside. */
+const RAFTER_IN = 11.25;
+const RAFTER_PLUMB_IN = RAFTER_IN * Math.hypot(1, SLOPE);
 const PAST_PLATE_IN = 1.75;
 const at = (xIn: number, yIn: number) => ({ x: X0 + xIn * IN, y: Y0 + yIn * IN });
 const wood = { "material.id": "wood" };
@@ -113,13 +117,13 @@ export function showcaseRafterPlates(): readonly Command[] {
     ...RAFTERS_IN.map((xIn, i): Command => ({
       type: "create_element", elementId: `s535-rafter-${i + 1}`, levelId: "L1", kind: "beam", label: `R-${i + 1}`,
       placement: { kind: "line", start: at(xIn, 0), end: at(xIn, endIn) },
-      baseOffsetMm: (LOW_PLATE_IN + RAFTER_IN) * IN, endOffsetMm: (LOW_PLATE_IN + endIn * SLOPE + RAFTER_IN) * IN,
-      size: { widthMm: 1.5 * IN, depthMm: RAFTER_IN * IN }, values: { mark: `R-${i + 1}`, ...wood },
+      baseOffsetMm: (LOW_PLATE_IN + RAFTER_PLUMB_IN) * IN, endOffsetMm: (LOW_PLATE_IN + endIn * SLOPE + RAFTER_PLUMB_IN) * IN,
+      size: { widthMm: 1.5 * IN, depthMm: RAFTER_IN * IN }, depthMeasured: "square", values: { mark: `R-${i + 1}`, ...wood },
     })),
     { type: "save_part_types", label: "Example load (S-535 demo)", types: [{ typeId: UNIT_TYPE, definition: UNIT }] },
     {
       type: "place_part", partId: "s535-unit", typeId: UNIT_TYPE, levelId: "L1", position: at(RAFTERS_IN[1], endIn / 2), rotationDeg: 0, mark: "U-1",
-      offsetMm: (LOW_PLATE_IN + RAFTER_IN + (endIn / 2) * SLOPE + CURB_IN) * IN, curbMm: CURB_IN * IN, values: {}, host: { kind: "element", elementId: "s535-rafter-2", stationMm: (endIn / 2) * IN },
+      offsetMm: (LOW_PLATE_IN + RAFTER_PLUMB_IN + (endIn / 2) * SLOPE + CURB_IN) * IN, curbMm: CURB_IN * IN, values: {}, host: { kind: "element", elementId: "s535-rafter-2", stationMm: (endIn / 2) * IN },
     },
     { type: "assign_elements_to_group", groupId: RAFTER_PLATES_GROUP, ids: Object.values(RAFTER_PLATES_IDS).flat() },
     {
@@ -159,6 +163,7 @@ export function showcaseRafterPlates(): readonly Command[] {
         { runs: [{ text: "3. AT THE HIGH WALL THE RAFTER RUNS PAST THE PLATE AND ITS SLOPE LIFTS ITS END OFF IT. IT STILL MEETS THE PLATE'S INNER EDGE, SO NOTHING IS REPORTED. DETAIL 3 SHOWS IT." }] },
         { runs: [{ text: "4. RAISE A RAFTER CLEAR OF THE PLATE, OR CUT THE STUD UNDER IT SHORT, AND THE CHECK REPORTS AN ERROR AND THE GAP. TAKE AWAY THE STUDS ON ONE SIDE OF R-2 AND IT WARNS. DEMOLISH THEM IN A LATER PHASE AND IT NAMES THAT PHASE. NAIL A BLOCK TO THE SIDE OF R-1 OVER A LOWER STUD AND IT NAMES R-1, NOT THE GAP TO THAT STUD." }] },
         { runs: [{ text: "5. POSITION AND LOAD SHARE ONLY. THE BIRDSMOUTH, THE TIE AND THE PLATE'S STRENGTH AND BENDING ARE NOT CHECKED. SYNTHETIC, NOT FOR CONSTRUCTION." }] },
+        { runs: [{ text: "6. THE RAFTERS ARE 2X12S, 11 1/4 IN. DEEP SQUARE TO THEM AS THEY ARE SOLD, WHICH IS 11 7/8 IN. STRAIGHT DOWN AT 4:12. A RAFTER DRAWN BEFORE BEAMS SAID WHICH WAY THEIR DEPTH IS MEASURED IS READ STRAIGHT DOWN, AND struct.beam_depth_measure GIVES BOTH DEPTHS TO CHOOSE FROM." }] },
       ],
     },
   ];

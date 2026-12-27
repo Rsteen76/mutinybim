@@ -14,8 +14,9 @@ installFirstPartyAddOns();
 const { ft, in: inch, mm } = units;
 /** Top of the upper plate, inches. */
 const PLATE_TOP = 96;
-/** A 2x12 on a 4:12 slope, measured straight down. */
-const RAFTER = 11.25 / Math.cos(Math.atan(1 / 3));
+/** A 2x12 and what it measures straight down on a 4:12 slope. */
+const RAFTER_SIZE = 11.25;
+const RAFTER = RAFTER_SIZE / Math.cos(Math.atan(1 / 3));
 const wood = { "material.id": "wood" };
 
 interface Levels { readonly l1: string; readonly l2: string }
@@ -79,9 +80,10 @@ function studWall(ctx: ScriptContext, l: Levels, plates = 2, studTop = PLATE_TOP
 }
 
 /** A member over stud ST-3, from `y` (the wall's outer face is y = 0) into the room, its underside `gap` above the plate at its start. */
-function over(ctx: ScriptContext, l: Levels, mark: string, y: number, gap: number, opts: { slope?: number; width?: number; depth?: number; group?: string } = {}): void {
-  const { slope = 0, width = 1.5, depth = RAFTER } = opts;
-  building.beam(ctx, { level: l.l2, from: { x: inch(36), y: inch(y) }, to: { x: inch(36), y: inch(y + 120) }, width: inch(width), depth: inch(depth), startOffset: inch(depth + gap), endOffset: inch(depth + gap + slope * 120), mark, values: opts.group ? { ...wood, "struct.separation_group": opts.group } : wood });
+function over(ctx: ScriptContext, l: Levels, mark: string, y: number, gap: number, opts: { slope?: number; width?: number; depth?: number; group?: string; vertical?: boolean } = {}): void {
+  const { slope = 0, width = 1.5, depth = RAFTER_SIZE, vertical = false } = opts;
+  const down = vertical ? depth : depth * Math.hypot(1, slope);
+  building.beam(ctx, { level: l.l2, from: { x: inch(36), y: inch(y) }, to: { x: inch(36), y: inch(y + 120) }, width: inch(width), depth: inch(depth), startOffset: inch(down + gap), endOffset: inch(down + gap + slope * 120), ...(vertical ? { depthMeasured: "vertical" } : {}), mark, values: opts.group ? { ...wood, "struct.separation_group": opts.group } : wood });
 }
 
 /**
@@ -352,7 +354,7 @@ describe.each(ENDS)("what carries the plate under a rafter end %s", (_, y, gap, 
     const { says } = await frame((ctx, l) => {
       plateOn(ctx, l, []);
       rafter(ctx, l);
-      for (const x of [24, 48]) building.beam(ctx, { level: l.l2, from: { x: inch(x), y: inch(y) }, to: { x: inch(x), y: inch(y + 120) }, width: inch(1.5), depth: inch(RAFTER), startOffset: inch(RAFTER + gap), endOffset: inch(RAFTER + gap + slope * 120), mark: `N-${x}`, values: wood });
+      for (const x of [24, 48]) building.beam(ctx, { level: l.l2, from: { x: inch(x), y: inch(y) }, to: { x: inch(x), y: inch(y + 120) }, width: inch(1.5), depth: inch(RAFTER_SIZE), startOffset: inch(RAFTER + gap), endOffset: inch(RAFTER + gap + slope * 120), mark: `N-${x}`, values: wood });
     });
     expect(says("RF-1")).toEqual(["warning struct.beam_end_unsupported: RF-1's start rests on PL-0, but nothing carries PL-0 within 4'-0\" of it"]);
   });
@@ -535,7 +537,7 @@ describe.each(ENDS)("what carries the plate under a rafter end %s", (_, y, gap, 
     const found = await frame((ctx, l) => {
       plateOn(ctx, l, [[28], [44]]);
       lives.forEach((life, i) => {
-        building.beam(ctx, { level: l.l2, from: { x: inch(34 + 4 * i), y: inch(y) }, to: { x: inch(34 + 4 * i), y: inch(y + 120) }, width: inch(1.5), depth: inch(RAFTER), startOffset: inch(RAFTER + gap), endOffset: inch(RAFTER + gap + slope * 120), mark: `R-${life}`, values: wood });
+        building.beam(ctx, { level: l.l2, from: { x: inch(34 + 4 * i), y: inch(y) }, to: { x: inch(34 + 4 * i), y: inch(y + 120) }, width: inch(1.5), depth: inch(RAFTER_SIZE), startOffset: inch(RAFTER + gap), endOffset: inch(RAFTER + gap + slope * 120), mark: `R-${life}`, values: wood });
         setLife(ctx, `R-${life}`, life);
       });
       for (const mark of ["PL-0", "PL-1", "ST-28", "ST-44"]) setLife(ctx, mark, "built");
@@ -699,7 +701,12 @@ describe("a member's end over a stud that doesn't touch it", () => {
 
   it("says how far a sloped rafter is above its plate, straight up", async () => {
     // A 2x12 on 4 in 12 placed for its own depth square to the slope, but drawn 11 1/4 in. straight down: 0.609 in. clear.
-    const { says } = await frame((ctx, l) => { plateOn(ctx, l, [[36]], 1); over(ctx, l, "RF-1", 0, 3.5 / 3 + RAFTER - 11.25, { slope: -1 / 3, depth: 11.25 }); });
+    const drawn = (vertical: boolean) => frame((ctx, l) => {
+      plateOn(ctx, l, [[36]], 1);
+      over(ctx, l, "RF-1", 0, 3.5 / 3 + (vertical ? RAFTER - RAFTER_SIZE : 0), { slope: -1 / 3, vertical });
+    });
+    expect((await drawn(false)).says("RF-1")).toEqual([]);
+    const { says } = await drawn(true);
     expect(says("RF-1")).toEqual(['error struct.bearing_length: RF-1 is 0.625" above PL-0 at its start: the load path takes ST-36 under it as the support, but nothing carries it']);
   });
 });

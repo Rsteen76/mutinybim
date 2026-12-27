@@ -74,3 +74,16 @@ it("lets an older app work beside a level one, keeps the field through its edits
   expect((await store.head()).elements["r"]).toMatchObject({ placement: { endOffsetMm: 500 }, depthMeasured: "square" });
   expect(old.received.at(-1)).toMatchObject({ type: "denied" });
 });
+
+it("lets everyone go on drawing beams while an older app is open: a level one says square and reaches it, a new depth too", async () => {
+  const { hub, store } = await open(0);
+  const old = attach(hub, "old", true);
+  const current = attach(hub, "current", false);
+  await settle();
+  current.client.submit({ type: "create_element", elementId: "n", levelId: "L1", kind: "beam", placement: { ...line, start: { x: 0, y: 900 }, end: { x: 3000, y: 900 } }, size: { widthMm: 38.1, depthMm: 285.75 }, depthMeasured: "square" } as Command);
+  current.client.submit({ type: "set_beam_depth", elementIds: ["n"], depthMm: 235 } as Command);
+  await settle();
+  expect((await store.head()).elements["n"]).toMatchObject({ depthMeasured: "square", depthMm: 235 });
+  expect(old.received.map((m) => m.type)).not.toContain("denied");
+  expect(old.client.confirmedModel()?.elements["n"]).toMatchObject({ depthMm: 235 });
+});

@@ -179,7 +179,7 @@ describe("a level beam keeps its height through an IFC round trip (#258)", () =>
     expect(line?.linked).toEqual([{ reason: "its drawn section does not match the stated catalogue profile", count: 1 }]);
   });
 
-  it("lands each level showcase beam at its original heights and keeps the sloped edge linked", () => {
+  it("lands each showcase beam at its original heights, the sloped ones at their stated size square to them", () => {
     const showcase = createShowcaseDemoModel("beam-height-showcase");
     // Sixteen precast beams keep their profiles as linked meshes (#1217), including the S-507 tee and S-601 pocket girder.
     const originals = Object.values(showcase.elements).filter((e): e is Beam => e.kind === "beam" && e.classId !== "struct.beam_precast");
@@ -189,19 +189,19 @@ describe("a level beam keeps its height through an IFC round trip (#258)", () =>
     const { back, after, of, isLinked } = landed(showcase, exported(showcase));
     expect(back.report.classes.find((c) => c.label === "Steel beams")).toMatchObject({ converted: steelCount, linked: [] });
     expect(back.report.classes.find((c) => c.label === "Precast concrete beams")).toMatchObject({ converted: 2, linked: [{ reason: "its shape is a mesh", count: 16 }] });
-    // The plain sloped edge and the two wood rafters have no declared precast section.
-    expect(back.report.classes.find((c) => c.label === "Beams")).toMatchObject({ linked: [{ reason: "it slopes", count: 3 }] });
+    // The plain sloped edge and the two wood rafters state their depth square to them, so they come back as beams too.
+    expect(back.report.classes.find((c) => c.label === "Beams")).toMatchObject({ linked: [] });
     for (const before of originals) {
-      if (rafters.includes(before)) {
-        const { start, end } = line3d(showcase, before);
-        expect(end.z - start.z).toBeCloseTo((end.y - start.y) / 3, 3);
-        expect(isLinked(before.id)).toBe(true);
-        continue;
-      }
-      if (before.id === "pc-edge") {
-        const edge = line3d(showcase, before);
-        expect(edge.end.z - edge.start.z).toBe(-305);
-        expect(isLinked(before.id)).toBe(true);
+      if (rafters.includes(before) || before.id === "pc-edge") {
+        const [want, actual] = [line3d(showcase, before), line3d(after, of(before.id))];
+        expect(want.end.z - want.start.z).toBeCloseTo(before.id === "pc-edge" ? -305 : (want.end.y - want.start.y) / 3, 3);
+        expect(isLinked(before.id)).toBe(false);
+        expect(of(before.id).depthMeasured).toBe("square");
+        expect(of(before.id).depthMm).toBeCloseTo(before.depthMm ?? NaN, 1);
+        expect(of(before.id).widthMm).toBeCloseTo(before.widthMm ?? NaN, 1);
+        for (const end of ["start", "end"] as const) {
+          for (const axis of ["x", "y", "z"] as const) expect(Math.abs(actual[end][axis] - want[end][axis])).toBeLessThan(0.1);
+        }
         continue;
       }
       const got = of(before.id);

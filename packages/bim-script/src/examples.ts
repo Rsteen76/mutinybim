@@ -2657,6 +2657,12 @@ const ABOUT: readonly Omit<KitExample, "source">[] = [
     topics: ["beam roll", "rolled beam", "rotate beam", "rollDeg", "purlin", "sloping rafter", "purlin clash", "rotate rectangular beam", "tilt beam section"],
   },
   {
+    name: "sloped-beam-depth",
+    title: "Measure a sloped rafter's depth square to it",
+    builds: "A 2x12 at 4:12 on two posts cut for its true 11 1/4 in. depth. Measured vertically its underside is 5/8 in. above them, and the check reports the upper post (its seat gap allows 1 in. at the lower one). building.setBeamDepth measures it square, and nothing is reported.",
+    topics: ["sloped beam", "beam depth", "rafter", "square to the beam", "vertical depth", "depthMeasured", "bearing gap", "2x12", "roof slope", "building.setBeamDepth"],
+  },
+  {
     name: "rafter-insulation",
     title: "Insulate one rafter bay",
     builds: "Places a 600 × 2000 mm field between two parallel rafters. Its 160 mm thickness perpendicular to the roof gives 0.192 m³. Set resize to change it to 120 mm.",

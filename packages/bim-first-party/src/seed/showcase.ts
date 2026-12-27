@@ -10093,7 +10093,7 @@ function buildShowcase(modelId: string): ModelState {
         { runs: [{ text: "1. DOUBLE TEES DT-R1, DT-R2: 12DT30+3 FIELD-TOPPED (2\" FLANGE), 59'-6\" LONG, TOP RISING 5% (2'-11 3/4\") FROM LEVEL 1 AT THE WEST END. DT-R2 CUT DOWN TO 9'-6\" WIDE, STEMS 6'-0\" APART AS DT-R1." }] },
         { runs: [{ text: "2. SPANDRELS SP-S, SP-N: 8\" × 5'-0\", FOLLOWING THE SAME SLOPE, TOP 3'-0\" ABOVE THE TEES." }] },
         { runs: [{ text: "3. TOPPING: 3\" CAST-IN-PLACE, ONE PLANE RISING 5% EAST, 3\" ABOVE LEVEL 1 ALONG ITS LOW EDGE." }] },
-        { runs: [{ text: "4. BEAM VOLUME USES SECTION AREA × PLAN LENGTH FOR PLUMB ENDS. TOPPING IS MEASURED SEPARATELY." }] },
+        { runs: [{ text: "4. BEAM VOLUME USES SECTION AREA × LENGTH ALONG THE SLOPE. TOPPING IS MEASURED SEPARATELY." }] },
         { runs: [{ text: "SYNTHETIC DEMO FRAMING: NOT FOR CONSTRUCTION.", bold: true }] },
       ],
     },

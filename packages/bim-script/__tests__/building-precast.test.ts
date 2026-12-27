@@ -7,7 +7,7 @@
  * section, and an unknown section is refused in words instead of becoming a
  * default steel beam.
  */
-import { DEFAULT_SETTINGS, ELEMENTS_CREATE_FEATURE, executeCommand, takeoffTotals, WALLS_TOP_CONSTRAINT_FEATURE, withUpgradePolicy, type Beam, type Column, type ModelState, type Revision } from "@permitzip/bim-kernel";
+import { BEAMS_DEPTH_SQUARE_FEATURE, DEFAULT_SETTINGS, ELEMENTS_CREATE_FEATURE, executeCommand, takeoffTotals, WALLS_TOP_CONSTRAINT_FEATURE, withUpgradePolicy, type Beam, type Column, type ModelState, type Revision } from "@permitzip/bim-kernel";
 import { installFirstPartyAddOns } from "@permitzip/bim-first-party";
 import { precastSectionById } from "@permitzip/bim-pack-structural";
 import { to } from "@permitzip/bim-units";
@@ -18,7 +18,7 @@ const empty = (): ModelState => ({ modelId: "script-precast", revision: 0 as Rev
 
 async function run(body: (ctx: ScriptContext) => void, start = empty()): Promise<ModelState> {
   const script = defineScript({ kind: "layout", reads: { levels: true }, parameters: {}, run: body });
-  const out = await runScript(script, { slice: sliceModel(start, script.manifest.reads, [], [ELEMENTS_CREATE_FEATURE, WALLS_TOP_CONSTRAINT_FEATURE]), values: {}, scriptHash: "sha256:precast-test" });
+  const out = await runScript(script, { slice: sliceModel(start, script.manifest.reads, [], [BEAMS_DEPTH_SQUARE_FEATURE, ELEMENTS_CREATE_FEATURE, WALLS_TOP_CONSTRAINT_FEATURE]), values: {}, scriptHash: "sha256:precast-test" });
   if (out.kind !== "edits") throw new Error(`expected edits, got ${out.kind}`);
   let model = start;
   withUpgradePolicy(
@@ -66,7 +66,7 @@ describe("building.beam and building.column with a precast section", () => {
     expect(vol("struct.column_precast")).toBeCloseTo(0.6096 * 0.6096 * 11 * FT * 1e-3, 9);
   });
 
-  it("reports slope length and plan-run volume for a catalogue ramp tee with plumb ends", async () => {
+  it("reports a ramp tee's length along the slope, and its volume as cast over that length", async () => {
     const model = await run((ctx) => {
       levels(ctx);
       building.beam(ctx, { id: "ramp", level: "L1", from: { x: units.ft(0), y: units.ft(0) }, to: { x: units.ft(60), y: units.ft(0) },
@@ -75,7 +75,7 @@ describe("building.beam and building.column with a precast section", () => {
     const measures = takeoffTotals(model.elements).filter((row) => row.classId === "struct.beam_precast");
     const value = (key: string) => measures.find((row) => row.measure.key === key)?.value;
     expect(value("qto.length")).toBeCloseTo(Math.hypot(60, 3) * FT * 1e-3, 6);
-    expect(value("qto.volume")).toBeCloseTo(to(precastSectionById("12DT30")!.area, "m2") * 60 * FT * 1e-3, 6);
+    expect(value("qto.volume")).toBeCloseTo(to(precastSectionById("12DT30")!.area, "m2") * Math.hypot(60, 3) * FT * 1e-3, 6);
   });
 
   it("checks flange width through the same input that sets the beam dimensions", async () => {

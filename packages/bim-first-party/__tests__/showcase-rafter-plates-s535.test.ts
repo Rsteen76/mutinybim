@@ -50,6 +50,16 @@ it("reports nothing as drawn, and both ends of a rafter raised off the plates", 
   for (const said of raised) expect(said).toMatch(/^struct\.bearing_length: S[LH]-2 is .+ from R-1 at its (start|end) but stops too low to carry it/);
 });
 
+it("draws the 2x12s 11 1/4 in. deep square to them, and asks about one that doesn't say so", () => {
+  const rafter = model.elements[first];
+  if (rafter?.kind !== "beam") throw new Error("The rafter is missing");
+  expect(rafter).toMatchObject({ depthMm: 11.25 * 25.4, depthMeasured: "square" });
+  const { depthMeasured: _said, ...unsaid } = rafter;
+  const [gap, asked] = findings({ ...model, elements: { ...model.elements, [first]: unsaid } }, ["struct.bearing_length", "struct.beam_depth_measure"]).filter((f) => f.includes(": R-1 is ")).sort().reverse();
+  expect(gap).toMatch(/^struct\.bearing_length: R-1 is 0\.625" above PH-2 at its end/);
+  expect(asked).toBe('struct.beam_depth_measure: R-1 is 11 1/4" deep vertically, 10 11/16" square to its slope. Say 10 11/16" and no bearing changes, or keep 11 1/4" and its underside drops 5/8"');
+});
+
 it("names the plate and the stud where a stud is short, and the plate where one side of an end has no stud", () => {
   const short = ["s535-stud-low-1", "s535-stud-high-1"].map((id) => {
     const stud = model.elements[id];

@@ -270,6 +270,7 @@ From an add-on.
 | `struct.footing_outline_invalid` | error | 1 | `default`, `issue` | none | Footing with an outline that can't be used |
 | `struct.footing_butt_inactive` | warning | 1 | `default`, `issue` | none | Strip footing whose link to a pad no longer applies |
 | `struct.beam_section_unresolved` | warning | 1 | `default`, `coordination`, `issue` | none | Beam section isn't in the steel catalogue |
+| `struct.beam_depth_measure` | info | 1 | `default`, `coordination`, `issue` | limits: Reported only when the two depths differ by more than the check's clash tolerance (checks.clashReport `tolerance`, default 1/2 in.), so a parking ramp's beams stay quiet. A beam that says how its depth is measured, square or vertical, is not reported. Neither is one steeper than 45°, whose depth can't be measured square to it, or a curved one. It does not know which depth was meant, and checks no bearing itself: struct.bearing_length does. | Sloped beam whose depth is measured vertically, so it is shallower than its size square to its slope. Say which was meant |
 
 ## systems
 

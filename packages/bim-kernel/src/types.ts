@@ -550,7 +550,8 @@ export interface Beam extends ModelElementBase, ElementCore {
   readonly depthMm?: number;
   /**
    * Which way the stated depth (and every height in its section: an outline's `y`, a flange's thickness) is measured on
-   * a sloped beam. `"square"`: square to the member, as its size is sold. Absent: vertically. The same thing on a level beam.
+   * a sloped beam. `"square"`: square to the member, as its size is sold. `"vertical"`, or absent on a beam that never
+   * said: vertically. The same thing on a level beam.
    * `beamDepthScale` (`elements/beam-depth.ts`) turns either into the vertical depth.
    */
   readonly depthMeasured?: string;

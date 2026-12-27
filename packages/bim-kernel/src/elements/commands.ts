@@ -18,8 +18,8 @@ import { glazingMaterialProblem, isKernelMaterialValueKey, validateKernelMateria
 import { runLabel } from "../routing/run-label";
 import type { RunFitting } from "../routing/types";
 import { applyTextReplaces, textReplaceOpsSchema } from "../annotation/text-patch";
-import { BEAMS_DEPTH_SQUARE_FEATURE, BEAM_DEPTH_MEASURES } from "./beam-depth";
-import { SQUARE_DEPTH_OLDER_PEER } from "./beam-depth-gate";
+import { BEAM_DEPTH_MEASURES } from "./beam-depth";
+import { refuseBeamDepthOnOlderServer, refuseSquareDepthForOlderPeer } from "./beam-depth-gate";
 import "./discipline-gate";
 import "./class-refresh";
 import "../routing/pipe/materials";
@@ -1509,8 +1509,8 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
       }
       case "set_beam_depth": {
         const { measured } = command;
+        refuseBeamDepthOnOlderServer();
         if (measured === undefined && command.depthMm === undefined) refuse("invalid_value", "Give how the depth is measured, the new depth, or both");
-        if (!peerReads(BEAMS_DEPTH_SQUARE_FEATURE)) refuse("invalid_value", SQUARE_DEPTH_OLDER_PEER);
         // Kept as given, as when a beam is drawn: a 2x12 is 285.75 mm, not 285.8.
         const { depthMm } = command;
         const targets = core();
@@ -1524,9 +1524,10 @@ export function executeElementCommand(model: ModelState, command: ElementCommand
               refuse("invalid_value", `${coreElementName(el)} takes its depth from its section. Change the section instead, and leave the depth out`, [el.id]);
             }
           }
-          const { depthMeasured: before, ...rest } = base;
-          const kept = measured === undefined ? before : measured === "square" ? "square" : undefined;
-          write(el, { ...rest, ...(depthMm !== undefined ? { depthMm } : {}), ...(kept !== undefined ? { depthMeasured: kept } : {}) });
+          const next = { ...base, ...(depthMm !== undefined ? { depthMm } : {}), ...(measured !== undefined ? { depthMeasured: measured } : {}) };
+          // Only the change to square needs every app to read it: an older one draws a new depth, or a vertical one, right.
+          if (measured === "square") refuseSquareDepthForOlderPeer(next);
+          write(el, next);
         }
         const first = targets[0];
         const what = [depthMm !== undefined ? `${fineLengthText(depthMm, unitSystemOf(model))} deep` : "", measured === "square" ? "measured square to it" : measured === "vertical" ? "measured vertically" : ""].filter(Boolean).join(", ");

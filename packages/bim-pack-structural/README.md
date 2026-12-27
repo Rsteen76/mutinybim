@@ -215,6 +215,14 @@ looks at the plate's bending or crushing, and no code limit is applied: the
 engineer confirms that the plate can span there. A sloped plate, or one that
 stands on parts, isn't followed.
 
+**A sloped beam's depth.** `building.beam` measures it square to the beam, as
+its size is sold. A beam drawn before it could say so is read straight down, so
+a 2x12 at 4:12 is only 10 11/16 in. deep square to itself.
+`struct.beam_depth_measure` notes it when the two depths differ by more than the
+clash tolerance. It gives both depths and the two ways out: restate the smaller
+size, which changes no shape and no bearing, or keep the size, which moves the
+underside down. `building.setBeamDepth` does either.
+
 **Settings** (`checks.configureRules`): `connection_tolerance_in` on
 `struct.steel_connectivity` (default 2 in., a modeling default, not a code
 limit); `check_steel: true` on `struct.bearing_length`

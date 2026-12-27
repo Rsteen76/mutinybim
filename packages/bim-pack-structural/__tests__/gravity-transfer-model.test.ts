@@ -12,7 +12,7 @@
  * framing set carried twice, a changed load and moved geometry.
  */
 import { installFirstPartyAddOns } from "@permitzip/bim-first-party";
-import { buildSheetBaseScene, DEFAULT_SETTINGS, levelOf, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, executeCommand, GEOMETRY_SOLID_PROGRAM_2_FEATURE, KINDS_ADDON_OWNED_FEATURE, PARTS_PACK_VALUES_FEATURE, withUpgradePolicy, type BimElement, type Command, type ModelState, type Revision } from "@permitzip/bim-kernel";
+import { BEAMS_DEPTH_SQUARE_FEATURE, buildSheetBaseScene, DEFAULT_SETTINGS, levelOf, ELEMENTS_CORE_FEATURE, ELEMENTS_CREATE_FEATURE, executeCommand, GEOMETRY_SOLID_PROGRAM_2_FEATURE, KINDS_ADDON_OWNED_FEATURE, PARTS_PACK_VALUES_FEATURE, withUpgradePolicy, type BimElement, type Command, type ModelState, type Revision } from "@permitzip/bim-kernel";
 import { building, checks, defineScript, routes, runScript, sliceModel, structural, units, type ScriptContext, type ScriptOutput } from "@permitzip/bim-script";
 import house from "../../bim-script/examples/residential-gravity-transfer";
 import { forceSum, GRAVITY_TRANSFER_PLAN_GRAPHICS, GRAVITY_TRANSFER_SHEET_ID, gravityTransferOf, gravityTransferSets, gravityTransferSheetSpec, TRANSFER_KEYS, type GravityTransferRead } from "../src";
@@ -21,7 +21,7 @@ import { skylightCommand, withSkylights } from "./fixtures/roof-skylight-pack";
 
 installFirstPartyAddOns();
 
-const FEATURES: string[] = [ELEMENTS_CREATE_FEATURE, ELEMENTS_CORE_FEATURE, GEOMETRY_SOLID_PROGRAM_2_FEATURE, PARTS_PACK_VALUES_FEATURE, KINDS_ADDON_OWNED_FEATURE, "kinds:addon_shapes", "parts:unit_codes", "parts:long_text_values"];
+const FEATURES: string[] = [BEAMS_DEPTH_SQUARE_FEATURE, ELEMENTS_CREATE_FEATURE, ELEMENTS_CORE_FEATURE, GEOMETRY_SOLID_PROGRAM_2_FEATURE, PARTS_PACK_VALUES_FEATURE, KINDS_ADDON_OWNED_FEATURE, "kinds:addon_shapes", "parts:unit_codes", "parts:long_text_values"];
 const LB = 4.4482216152605;
 const lb = (n: number) => n / LB;
 const empty = (): ModelState => ({ modelId: "gravity-transfer", revision: 0 as Revision, elements: {}, connections: [], settings: DEFAULT_SETTINGS });

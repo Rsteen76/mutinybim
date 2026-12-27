@@ -5,7 +5,7 @@
  * takes `slope: { directionDeg, pitch }`, so a script can draw a precast
  * parking ramp (#1208). Nonsensical input is refused in words before any edit.
  */
-import { DEFAULT_SETTINGS, ELEMENTS_CREATE_FEATURE, executeCommand, withUpgradePolicy, type Beam, type ModelState, type Revision, type Slab } from "@permitzip/bim-kernel";
+import { BEAMS_DEPTH_SQUARE_FEATURE, DEFAULT_SETTINGS, ELEMENTS_CREATE_FEATURE, executeCommand, withUpgradePolicy, type Beam, type ModelState, type Revision, type Slab } from "@permitzip/bim-kernel";
 import { building, defineScript, runScript, sliceModel, units, type ScriptContext } from "../src";
 
 const EMPTY: ModelState = { modelId: "script-ramp", revision: 0 as Revision, elements: {}, connections: [], settings: DEFAULT_SETTINGS };
@@ -13,7 +13,7 @@ const p = (x: number, y: number) => ({ x: units.ft(x), y: units.ft(y) });
 
 async function run(body: (ctx: ScriptContext) => void) {
   const script = defineScript({ kind: "layout", reads: { levels: true }, parameters: {}, run: (ctx) => { building.level(ctx, { id: "L1", name: "Level 1", elevation: units.ft(0) }); body(ctx); } });
-  const out = await runScript(script, { slice: sliceModel(EMPTY, script.manifest.reads, [], [ELEMENTS_CREATE_FEATURE]), values: {}, scriptHash: "sha256:ramp-test" });
+  const out = await runScript(script, { slice: sliceModel(EMPTY, script.manifest.reads, [], [BEAMS_DEPTH_SQUARE_FEATURE, ELEMENTS_CREATE_FEATURE]), values: {}, scriptHash: "sha256:ramp-test" });
   return out;
 }
 

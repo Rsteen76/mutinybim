@@ -61,6 +61,8 @@ export function showcasePrecastBeam(id: string, section: string, mark: string, f
     ...(baseOffsetMm !== undefined ? { baseOffsetMm } : {}),
     ...(endOffsetMm !== undefined ? { endOffsetMm } : {}),
     size: precastSize(section, flangeWidthMm),
+    // As cast: the ramp's double tees and spandrels are their catalogue depth square to the slope.
+    depthMeasured: "square",
     values: { "struct.section": section, ...(flangeWidthMm !== undefined ? { "struct.flange_width": flangeWidthMm } : {}), "material.id": PRECAST, mark },
   };
 }
@@ -150,7 +152,7 @@ export function showcasePrecastSheet(model: ModelState): readonly Command[] {
         { runs: [{ text: "PRECAST CATALOGUE BASIS", bold: true }] },
         { runs: [{ text: "1. SECTIONS FROM THE STRUCTURAL PACK'S PRECAST CATALOGUE: TYPICAL PCI DESIGN HANDBOOK (8TH ED.) PROPORTIONS, NOT CHECKED AGAINST THE HANDBOOK. THE PRODUCER'S SHOP DRAWINGS GOVERN." }] },
         { runs: [{ text: "2. 12DT30 DOUBLE TEES BEAR ON THE 6 × 12 IN. LEDGES OF L42/24 AND IT42/24 WITH TOPS FLUSH. STEMS ARE DASHED IN PLAN." }] },
-        { runs: [{ text: "3. SCHEDULE INCLUDES THE S-202 RAMP. BEAM VOLUME USES PROFILE AREA × PLAN LENGTH FOR PLUMB ENDS. WEIGHT ASSUMES 150 PCF CONCRETE." }] },
+        { runs: [{ text: "3. SCHEDULE INCLUDES THE S-202 RAMP. BEAM VOLUME USES PROFILE AREA × LENGTH ALONG THE SLOPE. WEIGHT ASSUMES 150 PCF CONCRETE." }] },
       ],
     },
   ];

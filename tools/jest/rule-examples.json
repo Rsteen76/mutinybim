@@ -458,6 +458,9 @@
   "packages/bim-script/__tests__/polygon-footings-join.test.ts": [
     "struct.footing_outline_invalid"
   ],
+  "packages/bim-script/__tests__/sloped-beam-depth.test.ts": [
+    "struct.beam_depth_measure"
+  ],
   "packages/bim-script/__tests__/stair-arrival-binding.test.ts": [
     "architecture.stair_arrival"
   ],

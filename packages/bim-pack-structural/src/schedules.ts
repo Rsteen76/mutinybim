@@ -62,7 +62,7 @@ export const BEAM_SCHEDULE = list(
   "mark",
 );
 
-/** Precast members with their catalogue designation and the takeoff's concrete volume and weight (true section area × plan length for plumb-ended beams). */
+/** Precast members with their catalogue designation and the takeoff's concrete volume and weight (a plumb-ended beam: its section as deep as it is straight down × plan length). */
 export const PRECAST_SCHEDULE = list(
   "PRECAST CONCRETE MEMBER SCHEDULE",
   ["struct.beam_precast", "struct.column_precast"],

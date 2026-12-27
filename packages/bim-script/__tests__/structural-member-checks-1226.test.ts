@@ -590,7 +590,8 @@ describe("sloped beams with plumb ends", () => {
   };
 
   it.each([-50, -100, 100, -1500, 1500, 0])("frames flush into both girder faces with %i mm rise", async (rise) => {
-    expect(await inspect(rise, 0)).toEqual([]);
+    // The joist is 200 mm deep square to it, so its plumb ends are deeper on a slope. The girders are as deep as they are.
+    expect(await inspect(rise, 0, 0, 200 * Math.hypot(3000, rise) / 3000)).toEqual([]);
   });
 
   it.each([0.125, 1])("still measures %i inch seats below both plumb cuts", async (inches) => {

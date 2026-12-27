@@ -64,11 +64,14 @@ it("schedules each member's designation, concrete volume and weight from the tak
   // 3 × 12DT30 × 60 ft + L42/24 and IT42/24 × 36 ft + 2 × SP72/8 × 62 ft, m³.
   const a = (id: string) => to(precastSectionById(id)!.area, "m2");
   const bayVolume = (3 * a("12DT30") * 60 + (a("L42/24") + a("IT42/24")) * 36 + 2 * a("SP72/8") * 62) * FT * 1e-3;
-  // Plumb ends and vertical depth give the ramp members their plan run in this calculation.
+  // The ramp's members are their catalogue depth square to the slope, so their volume runs along it.
   // Showcase snaps the 59.5 ft run to whole millimetres at placement.
   // The ramp's tees are field-topped 12DT30+3s, DT-R2 cut down to 9'-6" (114 in.).
   const cut = to((doubleTeeOfWidth(precastSectionById("12DT30+3")!, 114 * 25.4) as PrecastSection).area, "m2");
-  const rampVolume = (a("12DT30+3") + cut + 2 * a("SP60/8")) * Math.round(59.5 * FT) * 1e-3;
+  const ramped = model.elements["ramp-dt-1"];
+  if (ramped?.kind !== "beam" || ramped.placement?.kind !== "line") throw new Error("Missing ramp tee");
+  const along = Math.hypot(Math.round(59.5 * FT), ramped.placement.endOffsetMm - ramped.placement.startOffsetMm);
+  const rampVolume = (a("12DT30+3") + cut + 2 * a("SP60/8")) * along * 1e-3;
   // Less S-603's two flange blockouts round PC-6, each 4 in. flange × 10 in. × 20 in. (800 in³).
   const troughVolume = 2 * a("12DT34") * 40 * FT * 1e-3 - 2 * 800 * Math.pow(0.0254, 3);
   // A-202 places the tee's ends on whole millimetres: 16 ft is 4,877 mm.
@@ -77,8 +80,7 @@ it("schedules each member's designation, concrete volume and weight from the tak
   const pocketVolume = a("IT42/24") * 30 * FT * 1e-3;
   expect(vol).toBeCloseTo(bayVolume + rampVolume + troughVolume + headGapVolume + pocketVolume + resectionVolume, 6);
   const rampPage = sceneToSvg(buildSheetSceneFor(model, "sheet-s202", { projectName: "Showcase" })).replace(/\u00a0/g, " ");
-  expect(rampPage).toContain("PLAN LENGTH FOR PLUMB ENDS");
-  expect(rampPage).not.toContain("MEASURE MEMBERS ALONG THEIR SLOPE");
+  expect(rampPage).toContain("LENGTH ALONG THE SLOPE");
   const page = sceneToSvg(buildSheetSceneFor(model, PRECAST_SHEET, { projectName: "Showcase" }));
   for (const text of ["12DT30", "IT42/24", "L42/24", "SP72/8", "PC24X24", "PRECAST CONCRETE MEMBER SCHEDULE"]) expect(page).toContain(text);
 });

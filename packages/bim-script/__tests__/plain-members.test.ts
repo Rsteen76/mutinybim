@@ -69,13 +69,13 @@ it("a plain beam or column in the way is a contact, at the hand-worked distance"
   }
 });
 
-it("a sloped plain beam is judged on its slope, with its depth measured plumb", async () => {
-  // Along x from 600 to 2600, top climbing 600 to 2600: the underside is 400 plumb below, so it passes 850 at x = 1250.
-  const m = await drawn((ctx, level) => { building.beam(ctx, { id: "member", level, from: { x: mm(600), y: mm(0) }, to: { x: mm(2600), y: mm(0) }, startOffset: mm(600), endOffset: mm(2600), width: mm(200), depth: mm(400) }); });
+it.each([["vertical", 400], ["square", 400 * Math.SQRT2]] as const)("a sloped plain beam is judged on its slope, with its depth measured %s", async (depthMeasured, plumb) => {
+  // Along x from 600 to 2600, top climbing 600 to 2600: the underside is `plumb` below, so it passes 850 at x = 850 + plumb.
+  const m = await drawn((ctx, level) => { building.beam(ctx, { id: "member", level, from: { x: mm(600), y: mm(0) }, to: { x: mm(2600), y: mm(0) }, startOffset: mm(600), endOffset: mm(2600), width: mm(200), depth: mm(400), depthMeasured }); });
   const [contact] = (await ask(m)).contacts;
   // The top reaches the cube's 750 underside at x = 750; the cube's leading face is 50 ahead of its centre.
   expect(contact!.enterMm).toBeCloseTo(700, 6);
-  expect(contact!.exitMm).toBeCloseTo(1300, 6);
+  expect(contact!.exitMm).toBeCloseTo(900 + plumb, 6);
 });
 
 it("an outlined or catalogue member in the way names itself but never claims contact", async () => {

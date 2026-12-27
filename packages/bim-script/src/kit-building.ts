@@ -57,6 +57,8 @@ import {
   ceilingGrid,
   ceilingGridCellCenter,
   assetDatumCommands,
+  BEAMS_DEPTH_SQUARE_FEATURE,
+  type BeamDepthMeasure,
   compareAssetBases,
   generateAssetBasis,
   connectionTypeOf,
@@ -1778,7 +1780,8 @@ const FLOOR_OPTIONS = knownOptionKeys<Parameters<typeof building.floor>[1]>({ le
 const ROOF_OPTIONS = knownOptionKeys<Parameters<typeof building.roof>[1]>({ level: true, points: true, holes: true, form: true, slopeRise: true, slopeDirectionDeg: true, zones: true, typeId: true, classId: true, thickness: true, height: true, baseOffset: true, material: true, values: true, label: true, id: true });
 const RAILING_OPTIONS = knownOptionKeys<Parameters<typeof building.railing>[1]>({ level: true, from: true, to: true, points: true, closed: true, height: true, style: true, postSpacing: true, balusterSpacing: true, handrail: true, baseOffset: true, material: true, id: true });
 const COLUMN_OPTIONS = knownOptionKeys<Parameters<typeof building.column>[1]>({ level: true, at: true, width: true, depth: true, height: true, topLevel: true, topOffset: true, baseOffset: true, rotationDeg: true, typeId: true, classId: true, section: true, grade: true, mark: true, columnMaterial: true, material: true, outline: true, sectionHole: true, values: true, id: true });
-const BEAM_OPTIONS = knownOptionKeys<Parameters<typeof building.beam>[1]>({ level: true, from: true, to: true, width: true, depth: true, section: true, grade: true, elasticModulus: true, camber: true, mark: true, baseOffset: true, startOffset: true, endOffset: true, blockouts: true, typeId: true, classId: true, material: true, outline: true, sectionHole: true, label: true, values: true, id: true });
+const BEAM_OPTIONS = knownOptionKeys<Parameters<typeof building.beam>[1]>({ level: true, from: true, to: true, width: true, depth: true, section: true, grade: true, elasticModulus: true, camber: true, mark: true, baseOffset: true, startOffset: true, endOffset: true, depthMeasured: true, blockouts: true, typeId: true, classId: true, material: true, outline: true, sectionHole: true, label: true, values: true, id: true });
+const BEAM_DEPTH_OPTIONS = knownOptionKeys<Parameters<typeof building.setBeamDepth>[2]>({ measured: true, depth: true });
 const FOOTING_OPTIONS = knownOptionKeys<Parameters<typeof building.footing>[1]>({ level: true, at: true, width: true, depth: true, outline: true, thickness: true, rotationDeg: true, baseOffset: true, mark: true, label: true, typeId: true, classId: true, material: true, values: true, id: true });
 const PILE_OPTIONS = knownOptionKeys<Parameters<typeof building.pile>[1]>({ level: true, at: true, diameter: true, length: true, baseOffset: true, mark: true, label: true, typeId: true, material: true, values: true, id: true });
 const PEDESTAL_OPTIONS = knownOptionKeys<Parameters<typeof building.pedestal>[1]>({ level: true, at: true, width: true, depth: true, height: true, shape: true, rotationDeg: true, baseOffset: true, mark: true, label: true, typeId: true, material: true, values: true, id: true });
@@ -3186,7 +3189,7 @@ export const building = {
     } satisfies Command);
     return id;
   },
-  /** A structural beam from `from` to `to` (top aligned to `level` + optional `baseOffset`), with optional rectangular `width`/`depth`, AISC `section` or precast concrete `section` (`12DT30`, field-topped `12DT34+3`, `IT32/20`, `L32/20`, `RB36/24`, `SP72/8`; a double tee's `width` is its flange width), `grade`, `elasticModulus` (E), `camber`, and `mark`; returns its id. An unknown section is refused; a wide flange the catalogue lacks is given with its own dimensions (`WideFlangeSpec`). A sloped beam (a parking ramp's double tee): `startOffset` and `endOffset`, each end's top above the level (ends plumb, depth vertical, at most 45°). Its own section (an angle, a lintel, an I from a file): `outline`, across its line (x to its left looking from `from` to `to`, y up, its top placed on the line); it sets the width and depth. */
+  /** A structural beam from `from` to `to` (top aligned to `level` + optional `baseOffset`), with optional rectangular `width`/`depth`, AISC `section` or precast concrete `section` (`12DT30`, field-topped `12DT34+3`, `IT32/20`, `L32/20`, `RB36/24`, `SP72/8`; a double tee's `width` is its flange width), `grade`, `elasticModulus` (E), `camber`, and `mark`; returns its id. An unknown section is refused; a wide flange the catalogue lacks is given with its own dimensions (`WideFlangeSpec`). A sloped beam (a parking ramp's double tee): `startOffset` and `endOffset`, each end's top above the level (ends plumb, at most 45°). Its depth is square to it, as its size is sold: a 2x12 is 11 1/4 in. deep square to it and 11 7/8 in. measured vertically at 4:12. `depthMeasured: "vertical"` takes `depth` (or the section's) as the vertical one, which is how scripts drew a sloped beam before this option. Its own section (an angle, a lintel, an I from a file): `outline`, across its line (x to its left looking from `from` to `to`, y up, its top placed on the line); it sets the width and depth. */
   beam(
     ctx: ScriptContext,
     spec: {
@@ -3206,6 +3209,8 @@ export const building = {
       readonly startOffset?: Measure;
       /** A sloped beam: its end's top above the level. Absent: level with the start. */
       readonly endOffset?: Measure;
+      /** Which way a sloped beam's depth is measured: `"square"` to it, as its size is sold (the default), or `"vertical"`. No difference on a level beam. */
+      readonly depthMeasured?: BeamDepthMeasure;
       /** A precast beam's blockouts (a double tee's flange cut round a column at a tee joint); see `building.setBeamBlockouts`. */
       readonly blockouts?: readonly BeamBlockout[];
       readonly typeId?: string;
@@ -3272,6 +3277,11 @@ export const building = {
             ...(depth !== undefined ? { depthMm: mm(depth, "Beam depth") } : {}),
           }
         : undefined;
+    const depthMeasured = spec.depthMeasured ?? "square";
+    if (depthMeasured !== "square" && depthMeasured !== "vertical") throw new ScriptRunError('building.beam: depthMeasured is "square" (to the beam, as its size is sold) or "vertical".');
+    const slopes = endOffsetMm !== undefined && endOffsetMm !== (startOffsetMm ?? 0);
+    // An older model server stores no measure. It draws every depth vertically, so only a sloped beam square to its depth needs it to know better.
+    const sayDepth = (slopes && depthMeasured === "square") || hasSliceFeature(ctx, BEAMS_DEPTH_SQUARE_FEATURE);
     const command: CreateElement = {
       type: "create_element",
       elementId: spec.id ?? ctx.id("beam"),
@@ -3282,7 +3292,8 @@ export const building = {
       ...(spec.typeId ? { typeId: spec.typeId } : {}),
       ...(sec ? { label: sec.id } : spec.label ? { label: spec.label } : {}),
       ...(startOffsetMm !== undefined ? { baseOffsetMm: startOffsetMm } : {}),
-      ...(endOffsetMm !== undefined && endOffsetMm !== (startOffsetMm ?? 0) ? { endOffsetMm } : {}),
+      ...(slopes ? { endOffsetMm } : {}),
+      ...(sayDepth ? { depthMeasured } : {}),
       ...(size && !spec.outline ? { size } : {}),
       ...(spec.outline ? { sectionOutline: spec.outline.map((q, i) => planMm(q, `Beam outline corner ${i + 1}`)) } : {}),
       ...(spec.sectionHole ? { sectionHole: spec.sectionHole.map((q, i) => planMm(q, `Beam void corner ${i + 1}`)) } : {}),
@@ -3290,6 +3301,23 @@ export const building = {
     };
     ctx.edit(command);
     return command.elementId;
+  },
+  /**
+   * Change how drawn beams' depth is measured, their depth, or both. `"square"` is square to the beam, as its size is
+   * sold; `"vertical"` is straight down. The top line stays where it is. On a sloped beam, changing only the measure moves
+   * its underside, so its bearing changes; give `depth` with it to say the size it should have. For example, a sloped 2x12
+   * drawn 11 7/8 in. deep vertically at 4:12 keeps its shape as `{ measured: "square", depth: units.in(11.25) }`. A beam
+   * that takes its depth from its section takes no `depth`: change the section.
+   */
+  setBeamDepth(ctx: ScriptContext, beamIds: string | readonly string[], spec: { readonly measured?: BeamDepthMeasure; readonly depth?: Measure }): void {
+    assertKnownOptions(spec, BEAM_DEPTH_OPTIONS, "setBeamDepth");
+    if (spec.measured === undefined && spec.depth === undefined) throw new ScriptRunError('building.setBeamDepth: give measured ("square" or "vertical"), depth, or both.');
+    ctx.edit({
+      type: "set_beam_depth",
+      elementIds: typeof beamIds === "string" ? [beamIds] : [...beamIds],
+      ...(spec.measured !== undefined ? { measured: spec.measured } : {}),
+      ...(spec.depth !== undefined ? { depthMm: mm(spec.depth, "Beam depth") } : {}),
+    });
   },
   /**
    * A precast beam's blockouts, as `building.beam` and `building.setBeamBlockouts`

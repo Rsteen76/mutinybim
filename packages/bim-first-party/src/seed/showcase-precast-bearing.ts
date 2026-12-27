@@ -133,7 +133,7 @@ export function showcasePrecastBearing(): readonly Command[] {
     {
       type: "create_element", elementId: ids.edge, levelId: "L2", kind: "beam", label: "E-1",
       placement: { kind: "line", start: at(2, 1), end: at(2, 39) }, endOffsetMm: -Math.round(FT),
-      size: { widthMm: Math.round(12 * IN), depthMm: Math.round(18 * IN) }, values: { mark: "E-1" },
+      size: { widthMm: Math.round(12 * IN), depthMm: Math.round(18 * IN) }, depthMeasured: "square", values: { mark: "E-1" },
     },
     // The girder's face is 12 in. off its line; each tee starts `seat` inside it.
     beam(ids.tees[0], "DT-1", [9, 1 - seat], [9, 39 + seat], 144, 34),
