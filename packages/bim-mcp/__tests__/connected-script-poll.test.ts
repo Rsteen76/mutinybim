@@ -102,6 +102,16 @@ describe("while a person decides", () => {
     expect(await result).toMatchObject({ ok: true, applied: saved });
   });
 
+  it("counts only the observed approval wait when a quick yes is followed by a stalled save", async () => {
+    const { call, run } = connection();
+    call.mockImplementation(async () => reply(performance.now() < 40_000 ? asking : { ...pending, waiting_for: "saving" }));
+    const result = run();
+    await jest.advanceTimersByTimeAsync(40_250);
+    expect(call.mock.calls.at(-1)?.[2]?.timeout).toBe(179_750);
+    await jest.advanceTimersByTimeAsync(179_750);
+    expect(await result).toMatchObject({ ok: false, applied: { status: "pending", apply_id: pending.apply_id } });
+  });
+
   it("still stops in the end", async () => {
     const { run } = savesAfter(Infinity, asking);
     const result = run();

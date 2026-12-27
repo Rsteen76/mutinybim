@@ -2472,7 +2472,7 @@ async function gate(helpers: ScriptToolHost, server: McpServer, extra: unknown, 
   setApplyPhase("approval");
   const hooks = applyApprovalHooks();
   // An apply answers pending while the person decides. Any other call lasts only as long as its client waits.
-  const io = { ...approvalIo(server, hooks ? APPROVAL_ANSWER_MS : APPROVAL_IN_CALL_MS), ...hooks, ...(hooks && onPage ? { waiting: (where: Parameters<typeof hooks.waiting>[0]) => {
+  const io = { ...approvalIo(server, hooks?.canAnswerPending ? APPROVAL_ANSWER_MS : APPROVAL_IN_CALL_MS), ...hooks, ...(hooks && onPage ? { waiting: (where: Parameters<typeof hooks.waiting>[0]) => {
     hooks.waiting(where);
     if (where.url) onPage(where.url);
   } } : {}) };

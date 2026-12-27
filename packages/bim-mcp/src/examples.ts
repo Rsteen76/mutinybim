@@ -107,7 +107,10 @@ export async function callCore(client: Client, name: string, args: Body, timeout
  */
 async function applyAndWait(client: Client, args: Body): Promise<Body> {
   const started = performance.now();
-  let deadline = started + CORE_TIMEOUT_MS;
+  const workDeadline = started + CORE_TIMEOUT_MS;
+  let deadline = workDeadline;
+  let askingSince: number | undefined;
+  let waitedMs = 0;
   let id: string | undefined;
   const unconfirmed = (): Body => ({
     status: "pending", ...(id ? { apply_id: id } : {}),
@@ -132,7 +135,17 @@ async function applyAndWait(client: Client, args: Body): Promise<Body> {
     if (result.status === "saved") return result;
     if (typeof result.apply_id !== "string" || !result.apply_id.trim()) return unconfirmed();
     id = result.apply_id;
-    if (result.waiting_for === "approval" && result.approval_url === undefined) deadline = started + CORE_TIMEOUT_MS + APPROVAL_ANSWER_MS;
+    // Keep polling during the question. Once it closes, credit only the observed
+    // wait, sharing one allowance across all approval intervals for this receipt.
+    const now = performance.now();
+    if (result.waiting_for === "approval" && result.approval_url === undefined) {
+      askingSince ??= now;
+      deadline = workDeadline + APPROVAL_ANSWER_MS;
+    } else if (askingSince !== undefined) {
+      waitedMs = Math.min(APPROVAL_ANSWER_MS, waitedMs + (now - askingSince));
+      askingSince = undefined;
+      deadline = workDeadline + waitedMs;
+    }
   }
 }
 
