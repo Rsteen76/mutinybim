@@ -1045,7 +1045,8 @@ function uncertifiedReach(def: PartTypeDefinition, model: PartModel3, driver: st
     // A point on the axis of each moving joint from this body down to the fixed piece, and each slide's travel. Any point
     // on an axis stays put in the bodies either side of it; the one level with the body's middle keeps the sum small.
     const corners = bodyBounds.flatMap((b) => boxCorners(b)).map((c) => apply(body.transform, c));
-    const mid = [0, 1, 2].map((a) => corners.reduce((t, c) => t + (c[a] ?? 0), 0) / corners.length) as unknown as Vec3;
+    const middle = (a: 0 | 1 | 2) => corners.reduce((t, c) => t + c[a], 0) / corners.length;
+    const mid: Vec3 = [middle(0), middle(1), middle(2)];
     const points: Vec3[] = [];
     let reach = 0;
     for (let j = jointOf.get(body.id), n = 0; j && n <= model.joints.length; j = jointOf.get(j.parent), n++) {
@@ -1762,9 +1763,10 @@ export function resolveSymbol(def: PartTypeDefinition, values: Readonly<Record<s
   return out;
 }
 
-export function resolveConnectors(def: PartTypeDefinition, values: Readonly<Record<string, ParamValue>> = {}): ResolvedConnector[] {
+/** Every connector with its sizes worked out, or the one named `only`, so another's formula with no value can't stop it. */
+export function resolveConnectors(def: PartTypeDefinition, values: Readonly<Record<string, ParamValue>> = {}, only?: string): ResolvedConnector[] {
   const r = (d: Dim | undefined) => (d === undefined ? undefined : resolveDim(def, values, d));
-  return def.connectors.map((c) => ({
+  return (only === undefined ? def.connectors : def.connectors.filter((c) => c.id === only)).map((c) => ({
     id: c.id,
     label: c.label,
     domain: c.domain,

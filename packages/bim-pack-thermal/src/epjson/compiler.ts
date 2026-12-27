@@ -26,6 +26,7 @@ import {
   type ElementId,
   type MaterialLayerSet,
   type ModelAnalyticalBoundaries,
+  type ShadingOmission,
   type ModelState,
   type ParsedThermalValue,
   type SiteDesignCondition,
@@ -682,6 +683,7 @@ function roofedOpeningNotices(model: ModelState, surfaces: readonly AnalyticalSu
     const area = `${roundN(o.areaM2, 2)} m²`;
     const roof = elementWords(model, o.hostElementId);
     if (o.reason === "ceiling") return `${area} of opening in ${roof} is over ceiling ${who}, which closes the room off from it, so it is counted as roof. Cut the ceiling there if the room is open to it.`;
+    if (o.reason === "unresolved") return `${who} overlaps another part in its opening in ${roof}, and what is left of it can't be worked out, so ${area} of the opening is counted as roof. Move or resize the parts so they don't overlap.`;
     if (o.reason === "partly") return `${who} takes only part of its opening in ${roof}. The other ${area} is counted as roof.`;
     const sun = model.elements[o.elementId]?.kind === "part"
       ? " Any sun through it is left out: if it is a skylight, state its SHGC (shgc) and U-value (u_value, W/(m²·K)) on its part type. If it is an insulated hatch, state only its U-value."
@@ -906,6 +908,21 @@ function collectWatchedElementIds(
   return [...ids].sort(byLex).map(asElementId);
 }
 
+/** What the document leaves out of the building's shade, one warning per reason. */
+function shadingOmissionWarnings(omissions: readonly ShadingOmission[]): string[] {
+  const named = (reason: ShadingOmission["reason"]): string | null => {
+    const ids = omissions.filter((o) => o.reason === reason).map((o) => o.elementId).sort(byLex);
+    if (ids.length === 0) return null;
+    return `${ids.slice(0, 5).join(", ")}${ids.length > 5 ? ` and ${ids.length - 5} more` : ""}`;
+  };
+  const walls = named("freestanding_wall");
+  const roofs = named("unreadable_height");
+  return [
+    ...(walls ? [`Walls that bound no room are not in this export and cast no shade: ${walls}. Roofs, slabs and canopies past the rooms still shade the building. If one of these walls stands close enough to shade a window, the cooling load here is on the high side.`] : []),
+    ...(roofs ? [`Roofs or slabs whose height can't be read cast no shade in this export: ${roofs}. Put each on a level, then export again.`] : []),
+  ];
+}
+
 /**
  * Compile a MutinyBIM `ModelState` into a deterministic EnergyPlus 26.1 `epJSON`
  * document with full geometry, materials, design days, internal loads, outdoor
@@ -925,6 +942,8 @@ export function compileModelToEpJson(model: ModelState, opts: EpJsonCompileOptio
     ...(opts.materialLayerSets ? { materialLayerSets: opts.materialLayerSets } : {}),
     ...(opts.linked ? { linked: opts.linked } : {}),
   });
+  // First, so a caller that keeps only the first warnings still shows what the shade leaves out.
+  warnings.push(...shadingOmissionWarnings(rawBoundaries.shadingOmissions));
 
   // A plenum sits on a ceiling level of its own, over the rooms of the level asked for.
   const plenums = plenumGeometry(model, rawBoundaries);
