@@ -8,7 +8,7 @@
  * then everything else waited on it, so nothing could land. Every case goes
  * through `applyMerge` with Main's own sequencer.
  */
-import { asElementId, validateModel, type BimElement, type Command, type MergeApprovalRecord, type PartTypeDefinition } from "@permitzip/bim-kernel";
+import { asElementId, commandSchema, validateModel, type BimElement, type Command, type MergeApprovalRecord, type PartTypeDefinition } from "@permitzip/bim-kernel";
 import { loadType, referenceDistribution } from "../../bim-kernel/__tests__/fixtures/electrical-building";
 import { applyMerge, InMemoryBranchHost, previewMerge, sequencerLander, type ApplyOutcome, type ApprovalSnapshot, type MergeApprovalSource, type MergeSides } from "../src";
 import { attach, avery, expectAnswer, settle } from "./support/b8-branch-host";
@@ -203,4 +203,35 @@ test("a new water system and the pipe that creates it need the same review", asy
   expect(held).toMatchObject({ landed: [], revisions: 0 });
   const approved = await merge({ edits, unapproved: ["architecture"] });
   expect(approved).toMatchObject({ landed: ["plumbing"], waiting: [], revisions: 1 });
+});
+
+// The kernel refuses a part type or layer set that names a material the model doesn't have.
+const FINISH: Command = commandSchema.parse({ type: "save_catalog_entry", entry: { type: "material", id: "project.trap_cover", name: "White trap cover", category: "finish", color: "#eceae4", roughness: 0.7 } });
+const covered = (material: string): PartTypeDefinition => ({ ...UNIT, familyName: "Sink", category: "plumbing_fixture", geometry: UNIT.geometry.map((g) => ({ ...g, material })) });
+const sink = (material: string): Command => ({ type: "save_part_types", types: [{ typeId: "type-sink", definition: covered(material) }] });
+
+test.each(["project.trap_cover", "Project.Trap_Cover"])("a part type lands after the project material its body names (%s)", async (material) => {
+  // The sink is drawn first, so its part is the first the merge would land.
+  const out = await merge({ edits: [sink("architecture.concrete_slab"), FINISH, sink(material)] });
+  expect(out.parts.map((p) => p.discipline)).toEqual(["plumbing", "architecture"]);
+  expect(out).toMatchObject({ allLanded: true, waiting: [], revisions: 2 });
+});
+
+test("a part type waits for the approval of the project material its body names, and says so", async () => {
+  const out = await merge({ edits: [FINISH, sink("project.trap_cover")], unapproved: ["architecture"] });
+  expect(out).toMatchObject({ landed: [], revisions: 0 });
+  expect(out.waiting.find((w) => w.discipline === "plumbing")?.words).toMatch(/^Plumbing can't land alone: .* in Architecture, which is still waiting\.$/);
+});
+
+test("a part type whose material is already the same on Main lands alone", async () => {
+  const out = await merge({ before: [FINISH], edits: [sink("project.trap_cover"), { type: "edit_service_link", linkId: "f-h1", description: "Distribution" }], unapproved: ["architecture"] });
+  expect(out).toMatchObject({ landed: ["plumbing"], revisions: 1 });
+});
+
+test("a project material's removal waits for the part type that stops naming it", async () => {
+  const edits: Command[] = [sink("architecture.concrete_slab"), remove("etype:material:PROJECT.TRAP_COVER")];
+  const held = await merge({ before: [FINISH, sink("project.trap_cover")], edits, unapproved: ["plumbing"] });
+  expect(held).toMatchObject({ landed: [], revisions: 0 });
+  const out = await merge({ before: [FINISH, sink("project.trap_cover")], edits });
+  expect(out).toMatchObject({ allLanded: true, waiting: [] });
 });
