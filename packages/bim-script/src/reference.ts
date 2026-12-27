@@ -8537,7 +8537,7 @@ export interface AnalyticalSurface {
   readonly uValue?: ParsedThermalValue;
   readonly rValue?: ParsedThermalValue;
   readonly subSurfaces: readonly AnalyticalSubSurface[];
-  /** Openings in the roof over the room that are counted as roof. Empty: nothing is in it, and the element is the roof. Unstated: what is in it states no SHGC or U-value. Partly: this much is beside the part that does. Ceiling: a ceiling closes the room off from it. */
+  /** Openings in the roof over the room that are counted as roof. Empty: nothing is in it, and the element is the roof. Unstated: what is in it states no SHGC or U-value. Partly: this much is beside the part that does. Ceiling: a ceiling closes the room off from this much of it. Unresolved: what other parts leave of a part that states one can't be worked out. */
   readonly roofedOpenings?: readonly { readonly hostElementId: string; readonly elementId: string; readonly reason: "empty" | "unstated" | "partly" | "ceiling" | "unresolved"; readonly areaM2: number }[];
 }
 export interface SpaceAnalyticalBoundaries {
