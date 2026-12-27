@@ -24,8 +24,12 @@ export const fetchWithClosedAnswers: FetchLike = async (url, init) => {
   const { id } = request;
 
   let settled = false;
+  let atLineStart = true;
   const events = createParser({
-    onEvent: (event) => { settled ||= Boolean(event.id) || answers(event.data, id); },
+    onEvent: (event) => {
+      // The SDK resumes after any event ID but only processes message events as replies.
+      settled ||= Boolean(event.id) || ((!event.event || event.event === "message") && answers(event.data, id));
+    },
   });
   const decoder = new TextDecoder();
   const reader = response.body.getReader();
@@ -35,13 +39,15 @@ export const fetchWithClosedAnswers: FetchLike = async (url, init) => {
       const { value } = await reader.read().catch(() => ({ value: undefined }));
       if (value) {
         events.feed(decoder.decode(value, { stream: true }));
+        if (value.length) atLineStart = value.at(-1) === 10 || value.at(-1) === 13;
         controller.enqueue(value);
         return;
       }
       if (!settled) {
         const closed = { jsonrpc: "2.0", id, error: { code: ErrorCode.ConnectionClosed, message: "Connection closed" } };
-        // The blank line first ends an event that was cut partway.
-        controller.enqueue(new TextEncoder().encode(`\n\ndata: ${JSON.stringify(closed)}\n\n`));
+        // Terminating a partial event with a blank line can turn a cut save into a
+        // success. Clear its ID and mark it as a non-message before closing it.
+        controller.enqueue(new TextEncoder().encode(`${atLineStart ? "" : "\n"}id:\nevent: incomplete\n\ndata: ${JSON.stringify(closed)}\n\n`));
       }
       controller.close();
     },

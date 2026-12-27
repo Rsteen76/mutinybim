@@ -71,6 +71,8 @@ it.each<[string, (call: Call) => void]>([
   ["is cut", ({ res }) => void setTimeout(() => res.destroy(), 50)],
   ["ends cleanly", ({ res }) => void res.end()],
   ["is cut partway through its answer", ({ id, res }) => void res.write(answer(id, { revision: 7 }).slice(0, -12), () => res.destroy())],
+  ["ends before the answer event's blank line", ({ id, res }) => void res.end(answer(id, { revision: 7 }).slice(0, -1))],
+  ["ends after a different event type with the same data", ({ id, res }) => void res.end(answer(id, { revision: 7 }).replace("event: message", "event: debug"))],
   ["ends after a message that isn't the answer", ({ res }) => void res.end(event({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }))],
 ])("a call fails once, as a closed connection, when its answer stream %s", async (_how, call) => {
   expect(await against({ call }, ...INFO)).toMatchObject(closed);
