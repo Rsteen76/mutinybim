@@ -1,4 +1,4 @@
-import { constructionMaterialId, elementsOfKind, elevationText, paperLengthText, readableSlab, slabTop, type BimElement, type Command, type ElementId, type FieldProvider, type ScheduleDefinitionV2, type Slab, type UnitSystem } from "@permitzip/bim-kernel";
+import { drawingCaps, constructionMaterialId, elementsOfKind, elevationText, paperLengthText, readableSlab, slabTop, type BimElement, type Command, type ElementId, type FieldProvider, type ScheduleDefinitionV2, type Slab, type UnitSystem } from "@permitzip/bim-kernel";
 import { bareDeckNote, wrapPlanNote } from "./plan-symbols";
 import { elementTypeValue, type FieldResolverDef } from "@permitzip/bim-pack/runtime";
 
@@ -64,7 +64,7 @@ export function enteredText(els: Elements, el: BimElement, key: string): string 
 /** The slab's type mark (`S1`), or null when it has no type or its type names no mark. */
 export function slabTypeMark(els: Elements, slab: BimElement): string | null {
   const mark = text(value(els, slab, SLAB_TYPE_KEYS.mark));
-  return mark === null ? null : mark.toUpperCase();
+  return printed(mark);
 }
 
 /**
@@ -171,7 +171,7 @@ export function slabIsOnGrade(els: Elements, slab: Slab): boolean {
 
 /** A slab-specific instruction overrides its type's until the override is cleared. */
 export function slabCustomNote(els: Elements, slab: BimElement): string | null {
-  return text(value(els, slab, SLAB_TYPE_KEYS.customNote))?.toUpperCase() ?? null;
+  return printed(text(value(els, slab, SLAB_TYPE_KEYS.customNote)));
 }
 
 /**
