@@ -601,7 +601,14 @@ describe("the model's own records the file has something for", () => {
 
     it("a level given the name of another storey of the file", () => {
       for (const host of [levels(["L1", "Erdgeschoss", 0], ["L2", "Dachgeschoss", 2700]), MODEL]) {
-        expect(said(run(imported(german, undefined, host), rename("L1", "Dachgeschoss")))).toContain(`What differs: Level "Dachgeschoss" is named "Erdgeschoss" in the file. ${ifChanged}`);
+        const model = imported(german, undefined, host);
+        expect(() => run(model, rename("L1", "Dachgeschoss"))).toThrow("There is already a level named Dachgeschoss");
+
+        // Existing files can contain a collision that a new edit must refuse, even with an imported upper level.
+        const lower = model.elements["L1"];
+        if (lower?.kind !== "level") throw new Error("fixture L1 missing");
+        const legacy = saved({ ...model, elements: { ...model.elements, L1: { ...lower, name: "Dachgeschoss" } } });
+        expect(said(legacy)).toContain(`What differs: Level "Dachgeschoss" is named "Erdgeschoss" in the file. ${ifChanged}`);
       }
     });
 
