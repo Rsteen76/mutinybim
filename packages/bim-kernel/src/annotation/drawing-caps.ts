@@ -17,13 +17,13 @@
 const CAPITAL_UNIT = "(?:W(?:h|p|dc|ac|th|e)?|VAh|VA[Rr]h?|var|VA|V(?:AC|DC|ac|dc|rms)?|A(?:h|IC|AC|DC|ac|dc|rms)?|Hz|Pa|eV|J|N|F|H|S|C|T|K|L|B(?:A|m|i)?|Bq|Gy|Sv|\u03a9|\u2126)";
 const MICRO = "[\u00b5\u03bc]";
 /** Small letters that spell no word, so they are units wherever they stand. */
-const METRIC = "[nmcdk]m|[mk]g|[nm]s|ml|k?l[mx]|[mk]?mol|mbar|kcal|kgf|m(?=[\u207b\u00b9\u00b2\u00b3\u2074])";
-const IMPERIAL = "(?:sq|cu)\\.?[ \u00a0\u202f](?:ft|in|yd)|ft|yd|lbs?|lbf|oz|kips?|plf|klf|pli|ps[if][gad]?|ks[if]|pc[fi]|[sa]?cfm|cfs|gp[mdhf]|fp[ms]|mph|rpm|pp[mb]|sf|[Gg]al|b?hp|hr|kcmil|[kM]?Btuh?|MMBtuh?|in(?=[\u00b2\u00b3\u2074]|\\^?[2-4](?![0-9]))";
+const METRIC = "[nmcdk]m|[mk]g|[nm]s|ml|lpm|k?l[mx]|[mk]?mol|mbar|kcal|kgf|m(?=[\u207b\u00b9\u00b2\u00b3\u2074])";
+const IMPERIAL = "(?:sq|cu)\\.?[ \u00a0\u202f](?:ft|in|yd)|ftUS|k?ft|yd|lbs?|lbf|oz|kips?|plf|klf|pli|ps[if][gad]?|ks[if]|pc[fi]|[sa]?cfm|cfs|gp[mdhf]|fp[ms]|mph|rpm|pp[mb]|sf|[Gg]al|b?hp|hr|k?cmil|[kM]?Btuh?|MMBtuh?|in(?=[\u00b2\u00b3\u2074]|\\^?[2-4](?![0-9]))";
 const SMALL = `(?:${METRIC}|${IMPERIAL})`;
 /** With a prefix, or with a small letter of its own. Without a prefix `We` and `var` are words, so they aren't here. */
-const SYMBOL = `(?:${MICRO}(?:${CAPITAL_UNIT}|[mgsl]|mol|bar|mho)|[mknpdchMGT]${CAPITAL_UNIT}|Wh|VAh|VArh?|Ah|Hz|Pa|eV|Bq|Gy|Sv|${SMALL})`;
+const SYMBOL = `(?:${MICRO}(?:${CAPITAL_UNIT}|[mgsl]|mol|bar|mho)|[mknpdchMGT]${CAPITAL_UNIT}|k?N-?m|Wh|VAh|VArh?|Ah|Hz|Pa|eV|Bq|Gy|Sv|${SMALL})`;
 /** Symbols that are also letters or words. They are units only after a number, or joined to another unit. */
-const LOOSE = "(?:in|min|sec|yr|bar|mho|mils?|tons?|deg|cd|ha|ac|cf|cy|lf|fc|ga|gr|[lmsghdk])";
+const LOOSE = "(?:in|min|sec|yr|rad|bar|mho|mils?|tons?|deg|cd|ha|ac|cf|cy|lf|fc|ga|gr|[lmsghdk])";
 const END = "(?![\\p{L}\\p{M}_])";
 /** `N·m`, `W/(m²·K)`, `L/s`: a capital unit alone starts a compound only before one of these. */
 const LEAD = `[WNJAVCLh](?=[\u00b7\u22c5/]\\(?(?:${SMALL}|min|[msh])${END})`;
@@ -37,9 +37,10 @@ const HEADING = "(?<=[\\p{L}\\d.] \\()(?:in|min|sec|m|s|h)(?=\\.?\\))|(?<=[\\p{L
 const POWER = "(?:\u207b?[\u00b9\u00b2\u00b3\u2074]|\\^?[2-4](?![0-9]))?";
 /** The rest of a compound unit: `kN·m`, `mW/(cm²·K)`, `kip-ft`, `h·ft²·°F/Btu`. */
 const REST = `(?:[\u00b7\u22c5*/-]\\(?(?:${SYMBOL}|${CAPITAL_UNIT}|${LOOSE}|\u00b0[FC])${END}${POWER}\\)?${END})*`;
-/** A gauge pressure's fluid: `in. w.g.`, `in.Hg`. */
-const FLUID = `(?:(?<=in)\\.?${SPACE}?(?:w\\.?[gc]\\.?|Hg)${END})?`;
-const UNIT = new RegExp(`(?<![\\p{L}\\p{M}_])(?:${SYMBOL}|${LEAD}|${AFTER_NUMBER}|${HEADING})${END}${POWER}${REST}${FLUID}`, "gu");
+/** Match the whole gauge unit before checking the final letter boundary:
+ * neither mmHg nor inHg has a word break before the fluid. */
+const GAUGE = `(?:mm|in|ft|")\\.?${SPACE}?(?:Hg|w\\.?[gc]\\.?|H2O)`;
+const UNIT = new RegExp(`(?<![\\p{L}\\p{M}_])(?:${GAUGE}|${SYMBOL}|${LEAD}|${AFTER_NUMBER}|${HEADING})${END}${POWER}${REST}`, "gu");
 const SMALL_LETTER = /\p{Ll}/u;
 const SYMBOL_LETTER = /[\u00b5\u0370-\u03ff\u1f00-\u1fff]/;
 const PROTECTED_TEXT = new RegExp(`${UNIT.source}|${SYMBOL_LETTER.source}+`, "gu");

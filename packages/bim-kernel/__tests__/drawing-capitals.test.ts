@@ -120,6 +120,24 @@ describe("capitals on drawings", () => {
     }
   });
 
+  it("measures and prints pressure units with or without a separator before the fluid", () => {
+    const typed = "Pressure 760 mmHg or 29.92 inHg";
+    const printed = "PRESSURE 760 mmHg OR 29.92 inHg";
+    expect(drawingCaps(typed)).toBe(printed);
+    expect(words(sceneToSvg(sceneOf(typed)))).toEqual([printed]);
+    // Compare against measuring the literal printed string with transformation off.
+    const width = (text: string) => textWidth("regular", text, 3);
+    expect(withDrawingCapitals(true, () => width(typed))).toEqual(withDrawingCapitals(false, () => width(printed)));
+    // The table estimator reserves extra space for lowercase m in capitals mode.
+    expect(estimateTextWidthMm(typed, 3)).toBe(estimateTextWidthMm(printed, 3));
+    expect(estimateTextWidthMm(typed, 3)).toBeLessThan(estimateTextWidthMm(typed.toUpperCase(), 3));
+    const split = layoutNote([{ runs: [{ text: "Pressure 760 mm", bold: true }, { text: "Hg or 29.92 inHg" }] }], { width: 100, height: null });
+    expect(split.lines.flatMap(l => l.pieces.map(pieceWords)).join("")).toBe(printed);
+    expect(drawingCaps("Gauge 760 mm Hg, 29.92 in.Hg, 2 ft w.c., 12 inH2O, 1 ftH2O, 2 inwc")).toBe("GAUGE 760 mm Hg, 29.92 in.Hg, 2 ft w.c., 12 inH2O, 1 ftH2O, 2 inwc");
+    expect(drawingCaps("Joint 3 kNm, 2 N·m/rad, 1 Ω/kft, 5 ftUS, 1 cmil, 2 lpm")).toBe("JOINT 3 kNm, 2 N·m/rad, 1 Ω/kft, 5 ftUS, 1 cmil, 2 lpm");
+    expect(drawingCaps("in which, mmHgauge, beginHg")).toBe("IN WHICH, MMHGAUGE, BEGINHG");
+  });
+
   it.each(["Trip", "Straße"])("keeps the case of a split unit after %s on revision overlays", (label) => {
     const paragraphs = (unit: string) => [{ runs: [{ text: `${label} 30 m`, bold: true }, { text: `${unit} max` }] }];
     const m = twoLevels();
