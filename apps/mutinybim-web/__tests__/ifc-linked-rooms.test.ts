@@ -227,6 +227,9 @@ describe("through the script tools", () => {
     const client = new Client({ name: "linked-rooms-test", version: "0.1.0" });
     await client.connect(clientTransport);
     try {
+      // Build the local runner before the first timed MCP request. Keep the
+      // actual script, its limits and the request timeout unchanged.
+      expect(await host.runner(undefined).availability()).toEqual({ ok: true });
       expect((await client.listTools()).tools.length).toBeLessThanOrEqual(CORE_TOOL_BUDGET);
       const summary = bodyOf(await client.callTool({ name: "bim_model_summary", arguments: { model_id: "demo" } }));
       expect(summary.linked_models).toMatchObject([{ id: "architect", element_count: 14, wall_count: 4, opening_count: 4, space_count: 4 }]);
