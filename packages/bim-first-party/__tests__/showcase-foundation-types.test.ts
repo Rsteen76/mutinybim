@@ -5,7 +5,7 @@
  * type marks, the quantity summary adds every placed instance, and the sheet prints it all in the
  * engineer's own words (reinforcement as typed, pier notes line for line).
  */
-import { drawingCaps, tagLines, buildSheetSceneFor, evaluateScheduleV2, executeCommand, fieldProviderRegistry, measureElement, sceneToSvg, sheetProof, type ModelState, type ScheduleDefinitionV2, type TagSpec } from "@permitzip/bim-kernel";
+import { drawingCaps, buildSheetSceneFor, evaluateScheduleV2, executeCommand, fieldProviderRegistry, measureElement, sceneToSvg, sheetProof, type ModelState, type ScheduleDefinitionV2 } from "@permitzip/bim-kernel";
 import { buildRowSet } from "@permitzip/bim-kernel/schedules";
 import { withModelStatePacks } from "@permitzip/bim-kernel/packs";
 import { CONCRETE_QUANTITY_SUMMARY, PAD_FOOTING_SCHEDULE, PIER_SCHEDULE, foundationDisplayMark } from "@permitzip/bim-pack-structural";
