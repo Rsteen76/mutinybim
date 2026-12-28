@@ -11,8 +11,8 @@ const SYMBOL = `(?:${MICRO}(?:${CAPITAL_UNIT}|[mgsl]|mol|bar|mho)|[mknpdchMGT]${
 /** Symbols that are also letters or words. They are units only after a number, or joined to another unit. */
 const LOOSE = "(?:in|min|sec|yr|rad|bar|mho|mils?|tons?|deg|cd|ha|ac|cf|cy|lf|fc|ga|gr|[lmsghdk])";
 const END = "(?![\\p{L}\\p{M}_])";
-/** `N·m`, `W/(m²·K)`, `L/s`: a capital unit alone starts a compound only before one of these. */
-const LEAD = `[WNJAVCLh](?=[\u00b7\u22c5/]\\(?(?:${SMALL}|min|[msh])${END})`;
+/** A single letter leads a compound such as `N·m`, `W/(m²·K)`, `L/s` or `m/s` only before another unit. */
+const LEAD = `[WNJAVCLhm](?=[\u00b7\u22c5/]\\(?(?:${SMALL}|min|[msh])${END})`;
 /** A number (`5`, `1,219`, `3 1/2`, `24x12`), but not the end of a name such as `S-623`. */
 const NUMBER = "(?<=(?<!(?<!\\d)[\\p{L}#](?<!ft)-?)(?<![\\d.,])[\\d\u00bc-\u00be\u2150-\u215e][\\d.,\u00bc-\u00be\u2150-\u215e]*";
 const SPACE = "[ \u00a0\u202f]";

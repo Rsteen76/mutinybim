@@ -1,7 +1,7 @@
 /** @jest-environment node */
 /** Every word a drawing prints is in capitals. The model, and the scene checks read, keep the words as they were typed. */
-import { withDrawingCapitals, DOCUMENTS_PRINT_CAPITALS_FEATURE, organizationOf, buildSheetDiffScenes, buildSheetSceneFor, drawingCaps, estimateTextWidthMm, fitTextToWidth, layoutNote, markupToPrimitives, layoutMarkupLabels, noteContentFingerprint, pieceWords, printSceneHash, sceneToSvg, sheetProof, textWidth, wrapTextToWidth, type DrawingItem, type Primitive, type SheetScene } from "../src";
-import { element, twoLevels } from "./a13a-fixtures";
+import { withDrawingCapitals, DOCUMENTS_PRINT_CAPITALS_FEATURE, DOCUMENTS_PRINT_CAPITALS_OPT_OUT_FEATURE, ORGANIZATION_SETTINGS_ID, organizationOf, buildSheetDiffScenes, buildSheetSceneFor, drawingCaps, estimateTextWidthMm, fitTextToWidth, layoutNote, markupToPrimitives, layoutMarkupLabels, noteContentFingerprint, pieceWords, printSceneHash, sceneToSvg, sheetProof, textWidth, wrapTextToWidth, type DrawingItem, type Primitive, type SheetScene } from "../src";
+import { element, Log, twoLevels } from "./a13a-fixtures";
 
 /** The words of each text in an SVG. */
 const words = (svg: string) => [...svg.matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map((m) => (m[1] ?? "").replace(/\u00a0/g, " ").trim()).filter(Boolean);
@@ -34,6 +34,18 @@ describe("capitals on drawings", () => {
     expect(organizationOf(m.head).printCapitals).toBe(false);
     m.ok({ type: "set_print_capitals", capitals: true });
     expect(read()).toContain("SEAL ALL SUPPLY JOINTS");
+  });
+
+  it("keeps an older model's explicit capitals on a black-only edit", () => {
+    const m = twoLevels();
+    const older = (feature: string) => feature !== DOCUMENTS_PRINT_CAPITALS_OPT_OUT_FEATURE;
+    m.ok({ type: "set_print_black_only", blackOnly: true }, older);
+    const settings = element(m.head, ORGANIZATION_SETTINGS_ID);
+    if (settings.kind !== "organization" || settings.entry.type !== "settings") throw new Error("no settings");
+    const legacy = { ...settings, entry: { ...settings.entry, printCapitals: true } };
+    const opened = new Log({ ...m.head, elements: { ...m.head.elements, [legacy.id]: legacy } });
+    opened.ok({ type: "set_print_black_only", blackOnly: false }, older);
+    expect(element(opened.head, legacy.id)).toMatchObject({ entry: { printCapitals: true } });
   });
 
   it("isolates measured scenes and refuses unsupported peers", () => {
@@ -118,6 +130,19 @@ describe("capitals on drawings", () => {
       expect(drawingCaps(typed)).toBe(shown);
       expect(drawingCaps(shown)).toBe(shown);
     }
+  });
+
+  it.each([
+    ["m/s", "m/s"],
+    ["Velocity (m/s)", "VELOCITY (m/s)"],
+    ["5 m/s", "5 m/s"],
+    ["m-101", "M-101"],
+  ] as const)("measures and exports %s with the same lettering", (typed, printed) => {
+    const width = (text: string) => textWidth("regular", text, 3);
+    expect(width(typed)).toBe(withDrawingCapitals(false, () => width(printed)));
+    const layout = layoutNote([{ runs: [{ text: typed }] }], { width: 80, height: null });
+    expect(layout.lines.flatMap(line => line.pieces.map(pieceWords)).join("")).toBe(printed);
+    expect(words(sceneToSvg(sceneOf(typed)))).toEqual([printed]);
   });
 
   it("measures and prints pressure units with or without a separator before the fluid", () => {
