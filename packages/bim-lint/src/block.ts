@@ -1,6 +1,7 @@
 import { partLabelOf, routingIssues, runLabel, type ModelState, type RunIssue } from "@permitzip/bim-kernel";
 import { withDefaultModelStatePacks } from "@permitzip/bim-kernel/packs";
 import type { Aabb } from "./geometry/convex";
+import { findingAccepted } from "./rules/registry";
 import { isNotChecked, notCheckedWords } from "./rules/not-checked";
 import { INCOMPLETE_TRAVEL_COVERAGE } from "./rules/packs/spatial";
 import { partBodyRole } from "./shapes";
@@ -114,6 +115,8 @@ function lintModelEdit(engine: LintEngine, input: LintEditInput, t0: number): Li
   const deadline = t0 + budget;
   const radius = config.scope_radius_ft * MM_PER_FT;
   if (engine.revision !== before.revision) engine.build(before);
+  // What a shape file changed is on both sides of the edit, and is not the edit's doing.
+  else engine.readNewShapes();
   // A changed part_type or element_type moves/resizes its indexed instances as both clearance owners and obstacles.
   const moved = engine.withTypedInstances(changedIds, before, after);
   const obstacleEditBoxes: Aabb[] = [];
@@ -182,7 +185,7 @@ function lintModelEdit(engine: LintEngine, input: LintEditInput, t0: number): Li
     if (err instanceof LintDeadline) return overBudget();
     throw err;
   }
-  const afterFindings = options.includeAccepted ? allAfter : allAfter.filter((f) => !options.accepted?.has(f.id));
+  const afterFindings = options.includeAccepted ? allAfter : allAfter.filter((f) => !findingAccepted(f, options.accepted));
   const had = new Set(beforeFindings.map((f) => f.id));
   const has = new Set(afterFindings.map((f) => f.id));
   const box = scope.box;

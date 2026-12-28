@@ -8,10 +8,12 @@ import { bindWalkGame, WalkGamePlay, type WalkGame } from '@permitzip/bim-kernel
 import { MutinyThemeProvider, mutinyDarkTheme, mutinyDefaultTheme } from '@permitzip/bim-ui'
 import type { ModelViewer3D, WalkGameView } from '@permitzip/bim-viewer-3d'
 import { clockText, walkedText, WalkGameHud, WalkGames } from '../src/editor/WalkGameHud'
+import { setWalkControlsHidden } from '../src/editor/walk-controls-hidden'
+import { useWalkGames, type WalkView } from '../src/editor/walk/use-walk-games'
 
 const at = (x: number) => ({ x, y: 0, z: 0 })
 const start = (x: number) => ({ x, y: 0 })
-const game: WalkGame = {
+const dinner: WalkGame = {
   version: 1, title: 'Dinner <img src=x onerror=alert(1)>', intro: 'Get it out hot.', timeLimitSeconds: 90,
   bindings: { places: { door: start(0), range: start(5000), table: start(10_000), line: { ...start(2500), radiusMm: 300 } } },
   counters: [{ id: 'plates', label: 'Plates' }, { id: 'quiet' }],
@@ -24,15 +26,17 @@ const game: WalkGame = {
   penalties: [{ id: 'line', label: 'Crossed the line', points: 3, when: [{ kind: 'enter', place: 'line' }] }],
 }
 
+const game = dinner
+
 /** The viewer's half, on the kernel's own rules: the chef stands where the test says. */
-function playing(missing: readonly string[] = [], said: WalkGameView['said'] = [], together: Partial<WalkGameView> = {}) {
+function playing(missing: readonly string[] = [], said: WalkGameView['said'] = [], together: Partial<WalkGameView> = {}, game: WalkGame = dinner, elements: Parameters<typeof bindWalkGame>[1] = {}) {
   let report: (view: WalkGameView | null) => void = () => {}
   let play: WalkGamePlay | null = null
   let role: string | null = null
   const show = () => play && report({ status: play.status(), role, lastPenalty: play.status().penalties[0]?.times ? { label: 'Crossed the line', points: 3 } : null, said, seat: role, others: 0, waits: false, ...together })
   const begin = jest.fn((as: string | null) => {
     role = as
-    play = new WalkGamePlay(game, bindWalkGame(game, {}), { people: as === null ? [] : [as] })
+    play = new WalkGamePlay(game, bindWalkGame(game, elements), { people: as === null ? [] : [as] })
     show()
   })
   const dispose = jest.fn()
@@ -43,7 +47,8 @@ function playing(missing: readonly string[] = [], said: WalkGameView['said'] = [
   const startWalkGame = jest.fn((_game: WalkGame, to: typeof report, _id?: string) => { report = to; return { missing, begin, gentle, end, change, dispose } })
   const viewer = { startWalkGame, onWalkRound: (tell: (id: string) => void) => { played.tell = tell; return () => { played.tell = null } } }
   const step = (seconds: number, x: number) => act(() => { play?.step(seconds, new Map([['chef', at(x)]])); show() })
-  return { viewer: viewer as unknown as ModelViewer3D, begin, gentle, end, change, dispose, step, startWalkGame, played }
+  const tried = (partId: string, use: string) => act(() => { play?.tried(partId, use); play?.step(0.1); show() })
+  return { tried, viewer: viewer as unknown as ModelViewer3D, begin, gentle, end, change, dispose, step, startWalkGame, played }
 }
 
 const hud = (viewer: ModelViewer3D, theme = mutinyDefaultTheme, played = game) => render(
@@ -190,13 +195,106 @@ it('says so when every role is taken', () => {
   expect(screen.getAllByRole('button').map((b) => b.textContent)).toEqual(['Sit out'])
 })
 
+const three = (id: string, walkGame?: WalkGame, more: object = {}) => ({ id, viewType: 'three_d', props: { ...(walkGame ? { walkGame } : {}), ...more } }) as unknown as WalkView
+const titled = (title: string): WalkGame => ({ ...game, title })
+const offered = () => [...(screen.queryByTestId('walk-game-offer')?.querySelectorAll('li') ?? [])].map((li) => li.querySelector('span')?.textContent)
+const button = (name: string) => screen.getByRole('button', { name })
+
+/** What `useWalk` and the shell do with the games of a model. */
+function walked(viewer: ModelViewer3D, views: readonly WalkView[], view: WalkView | null = null, theme = mutinyDefaultTheme) {
+  const now: { worn: string | null; walks: (on: boolean) => void } = { worn: null, walks: () => {} }
+  const Walk = ({ walking }: { walking: boolean }) => {
+    const games = useWalkGames(viewer, walking, view, views)
+    now.worn = games.worn?.id ?? null
+    return walking && <WalkGames viewer={viewer} games={games} units="metric" />
+  }
+  const at = (walking: boolean) => <MutinyThemeProvider theme={theme}><Walk walking={walking} /></MutinyThemeProvider>
+  const { rerender, container } = render(at(true))
+  now.walks = (on) => rerender(at(on))
+  return { now, container }
+}
+
+it.each([['light', mutinyDefaultTheme], ['dark', mutinyDarkTheme]])('offers the only game by name to whoever walks in from another view, and plays it as itself (%s)', (_name, theme) => {
+  const { viewer, startWalkGame, begin } = playing()
+  const { now, container } = walked(viewer, [three('hall'), three('dinner', game)], three('hall'), theme)
+  expect(offered()).toEqual([game.title])
+  expect(container.querySelector('img')).toBeNull()
+  expect(screen.queryByText('Games in this model')).toBeNull()
+  expect(startWalkGame).not.toHaveBeenCalled()
+  fireEvent.click(button(`Play ${game.title}`))
+  // The view it is saved on names the round, so everyone who picks it is in the same one.
+  expect(startWalkGame).toHaveBeenCalledWith(game, expect.any(Function), 'dinner')
+  expect([now.worn, offered()]).toEqual(['dinner', []])
+  fireEvent.click(button('Play Chef'))
+  expect(begin).toHaveBeenCalledWith('chef')
+  expect(screen.queryByRole('button', { name: 'Leave' })).toBeNull()
+  fireEvent.click(button('Stop game'))
+  fireEvent.click(button('Leave'))
+  expect([now.worn, offered()]).toEqual([null, [game.title]])
+})
+
+it('lists several games, never somebody\'s own working view or a plan, and nothing where there is none', () => {
+  const { viewer } = playing()
+  const views = [three('a', titled('Hide')), three('b', titled('Seek')), three('mine', titled('Draft'), { workingFor: 'ana' }), { ...three('plan', titled('Flat')), viewType: 'floor_plan' } as WalkView]
+  const { container } = walked(viewer, views)
+  expect(offered()).toEqual(['Hide', 'Seek'])
+  expect(screen.getByText('Games in this model')).toBeTruthy()
+  expect(container.querySelectorAll('[data-testid]')).toHaveLength(1)
+  expect(walked(viewer, [three('hall')]).container.querySelector('[data-testid], button')).toBeNull()
+})
+
+it('goes away with H, and once put away stays away until the next walk', () => {
+  const { viewer, played } = playing()
+  const { now } = walked(viewer, [three('a', titled('Hide'))])
+  act(() => setWalkControlsHidden(true))
+  expect(offered()).toEqual([])
+  act(() => setWalkControlsHidden(false))
+  expect(offered()).toEqual(['Hide'])
+  fireEvent.click(button('Hide this game for now'))
+  expect(offered()).toEqual([])
+  // Others can still bring this person into theirs, and leaving it is no reason to offer again.
+  act(() => played.tell?.('a'))
+  fireEvent.click(button('Leave'))
+  expect(offered()).toEqual([])
+  now.walks(false)
+  now.walks(true)
+  expect(offered()).toEqual(['Hide'])
+})
+
+it('shows a round that is on before the open view\'s own game, and leaves whoever has begun one alone', () => {
+  const { viewer, startWalkGame, played } = playing()
+  const own = three('hall', titled('Own'))
+  const { now } = walked(viewer, [own, three('a', titled('Hide')), three('b', titled('Seek'))], own)
+  expect([startWalkGame.mock.lastCall?.[2], offered()]).toEqual(['hall', ['Hide', 'Seek']])
+  act(() => played.tell?.('b'))
+  expect([startWalkGame.mock.lastCall?.[2], now.worn]).toEqual(['b', 'b'])
+  // Out of it: the round goes on, and says so again and again.
+  fireEvent.click(button('Leave'))
+  act(() => played.tell?.('b'))
+  expect([startWalkGame.mock.lastCall?.[2], now.worn, offered()]).toEqual(['hall', null, ['Seek', 'Hide']])
+  fireEvent.click(button('Play Chef'))
+  expect(offered()).toEqual([])
+  act(() => played.tell?.('a'))
+  expect([startWalkGame.mock.lastCall?.[2], now.worn]).toEqual(['hall', null])
+  expect(screen.getByTestId('walk-game-playing')).toBeTruthy()
+})
+
+it('reads the views once for as long as the list is the same', () => {
+  const { viewer } = playing()
+  let read = 0
+  const list = Array.from({ length: 300 }, (_, i) => { const view = three(`v${i}`); return { ...view, get props() { read += 1; return view.props } } })
+  const { now } = walked(viewer, list)
+  const first = read
+  for (let i = 0; i < 20; i++) now.walks(true)
+  expect([first > 0, read]).toEqual([true, first])
+})
+
 it('joins the game others in the walk play, whichever view someone walked in from', () => {
   const { viewer, startWalkGame, played } = playing()
-  const views = [{ id: 'plan', viewType: 'floor_plan' }, { id: 'dinner', viewType: 'three_d', props: { walkGame: game } }]
-  const { container } = render(<MutinyThemeProvider theme={mutinyDefaultTheme}><WalkGames viewer={viewer} view={null} views={views} units="metric" /></MutinyThemeProvider>)
+  walked(viewer, [three('dinner', game)])
   expect(startWalkGame).not.toHaveBeenCalled()
   act(() => played.tell?.('gone'))
-  expect(container.querySelector('[data-testid]')).toBeNull()
+  expect(screen.queryByTestId('walk-game-roles')).toBeNull()
   act(() => played.tell?.('dinner'))
   expect(startWalkGame).toHaveBeenCalledWith(game, expect.any(Function), 'dinner')
   act(() => played.tell?.('dinner'))
@@ -281,4 +379,57 @@ it('shrinks to the clock and what to do now while nothing happens, and grows bac
     fireEvent.focus(screen.getByRole('button', { name: 'Stop game' }))
     expect(whole()).toBe(true)
   } finally { jest.useRealTimers() }
+})
+
+it('lists what stopped someone, and compares the ways the job was done', async () => {
+  const job: WalkGame = {
+    version: 1, title: 'Service call', counters: [{ id: 'trips', label: 'Trips', start: 2 }],
+    bindings: { parts: { unit: 'rtu' }, places: { van: start(0), desk: start(5000) } },
+    roles: [{ id: 'chef', name: 'Mechanic', start: 'van' }],
+    objectives: [{ id: 'open', label: 'Open it', role: 'chef', kind: 'use', part: 'unit', interaction: 'cover' }, { id: 'read', label: 'Read the control', role: 'chef', kind: 'reach', at: 'desk' }],
+    ways: [{ id: 'roof', label: 'On the roof', objectives: ['open'] }, { id: 'in', label: 'From inside', objectives: ['read'] }],
+    stops: [
+      { id: 'cover', part: 'unit', interaction: 'cover', say: 'The cover needs 30 in. to open. There is 14 in. to SCREEN-1.', elementIds: ['screen-1'], objectives: ['open'] },
+      { id: 'rack', part: 'unit', interaction: 'rack', say: 'The rack needs 22 in. There is 14 in. to SCREEN-1.', elementIds: ['screen-1'], elementsMore: 4 },
+      { id: 'door', part: 'unit', interaction: 'door', say: 'Not checked: an add-on moves it.', checked: false },
+    ],
+  }
+  const elements = { rtu: { kind: 'part', id: 'rtu', levelId: 'L1', position: { x: 0, y: 0 }, rotationDeg: 0 }, L1: { kind: 'level', id: 'L1', elevationMm: 0 } } as unknown as Parameters<typeof bindWalkGame>[1]
+  const { viewer, tried, step } = playing([], [], {}, job, elements)
+  hud(viewer, mutinyDefaultTheme, job)
+  fireEvent.click(screen.getByRole('button', { name: 'Play Mechanic' }))
+  tried('rtu', 'cover')
+  expect(within(screen.getByRole('list', { name: 'To do now' })).getAllByRole('listitem').map((i) => i.textContent)).toEqual(['Read the control'])
+  step(5, 5000)
+  const lists = () => Object.fromEntries(within(screen.getByTestId('walk-game-stops')).getAllByRole('region').map((r) => [r.getAttribute('aria-label'), within(r).getAllByRole('listitem').map((i) => i.textContent)]))
+  expect(lists()).toEqual({
+    'What stopped you': ['The cover needs 30 in. to open. There is 14 in. to SCREEN-1.'],
+    'Also in the way, and not tried': ['The rack needs 22 in. There is 14 in. to SCREEN-1.'],
+    "Couldn't be checked": ['Not checked: an add-on moves it.'],
+  })
+  const writeText = jest.fn(async (_text: string) => undefined)
+  Object.assign(navigator, { clipboard: { writeText } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy this list' })) })
+  expect(writeText.mock.calls[0]?.[0].split('\n')).toEqual([
+    '- The cover needs 30 in. to open. There is 14 in. to SCREEN-1. In the way: screen-1.',
+    '- The rack needs 22 in. There is 14 in. to SCREEN-1. (nobody tried it) In the way: screen-1 and 4 more.',
+    '- Not checked: an add-on moves it.',
+  ])
+  fireEvent.click(screen.getByRole('button', { name: 'Play again' }))
+  step(60, 5000)
+  expect(within(screen.getByTestId('walk-game-tried')).getAllByRole('row').map((row) => [...row.children].map((c) => c.textContent))).toEqual([['How', 'Trips', 'Time'], ['From inside', '2', '0:05'], ['From inside', '2', '1:00']])
+})
+
+it("says a job can't be done when nothing is left to try", () => {
+  const job: WalkGame = {
+    version: 1, title: 'Service call', bindings: { parts: { unit: 'rtu' }, places: { van: start(0) } }, roles: [{ id: 'chef', name: 'Mechanic', start: 'van' }],
+    objectives: [{ id: 'open', label: 'Open it', role: 'chef', kind: 'use', part: 'unit', interaction: 'cover' }],
+    stops: [{ id: 'cover', part: 'unit', interaction: 'cover', say: 'There is 14 in.', objectives: ['open'] }],
+  }
+  const elements = { rtu: { kind: 'part', id: 'rtu', levelId: 'L1', position: { x: 0, y: 0 }, rotationDeg: 0 }, L1: { kind: 'level', id: 'L1', elevationMm: 0 } } as unknown as Parameters<typeof bindWalkGame>[1]
+  const { viewer, tried } = playing([], [], {}, job, elements)
+  hud(viewer, mutinyDefaultTheme, job)
+  fireEvent.click(screen.getByRole('button', { name: 'Play Mechanic' }))
+  tried('rtu', 'cover')
+  expect(screen.getByText("Can't be done: Service call")).toBeTruthy()
 })

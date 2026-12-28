@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ClassPlanGraphicsRow, ClassSolidPart, ClassSolidsRow, PlanGraphic } from "@permitzip/bim-kernel";
+import { STRUCTURAL_MATERIAL } from "../materials";
 import { wallFramingOf } from "./wall-framing-from-model";
 import { WALL_FRAMING_CLASS } from "./wall-framing-settings";
 
@@ -24,13 +25,21 @@ export const WALL_FRAMING_BODY: ClassSolidsRow = {
   solids(el, ctx) {
     const read = wallFramingOf(ctx.elements, el);
     if (!read || read.saved || read.duplicateOf) return [];
-    return read.members.map((m): ClassSolidPart => ({
+    return read.members.map((m): ClassSolidPart => m.slope ? {
+      shape: { form: "prisms", category: "structure", role: "architecture", blocks: [m.dropMm !== undefined
+        ? { outline: m.outline, z0: ctx.floorMm + m.slope.z - m.dropMm, z1: ctx.floorMm + m.slope.z, tilt0: { at: m.slope.at, rise: m.slope.rise }, tilt1: { at: m.slope.at, rise: m.slope.rise } }
+        : { outline: m.outline, z0: ctx.floorMm + m.zBottom, z1: ctx.floorMm + m.slope.z, tilt1: { at: m.slope.at, rise: m.slope.rise } }] },
+      materialId: STRUCTURAL_MATERIAL.framingLumber,
+      resolvedSection: true,
+    } : ({
       shape: { form: "prism", category: "structure", role: "architecture", outline: m.outline, z0: ctx.floorMm + m.zBottom, z1: ctx.floorMm + m.zTop },
+      materialId: STRUCTURAL_MATERIAL.framingLumber,
+      resolvedSection: true,
     }));
   },
 };
 
-const VERTICAL = new Set(["stud", "end_stud", "corner_stud", "tee_backing", "king_stud", "jack_stud", "cripple"]);
+const VERTICAL = new Set(["stud", "end_stud", "corner_stud", "tee_backing", "king_stud", "jack_stud", "pack_stud", "pocket_stud", "cripple"]);
 
 export const WALL_FRAMING_PLAN_GRAPHICS: ClassPlanGraphicsRow = {
   classId: WALL_FRAMING_CLASS,

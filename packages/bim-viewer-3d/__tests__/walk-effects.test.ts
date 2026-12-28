@@ -13,6 +13,7 @@ import { Building, loadType } from "../../bim-kernel/__tests__/fixtures/electric
 import { SceneLightingController, type SceneLightEmitter } from "../src/scene-lighting";
 import { WalkEffects } from "../src/walk-effects";
 import { FLICKER_GROUPS } from "../src/walk-light";
+import { WalkLighting } from "../src/walk-lighting";
 import { WalkUse, walkTargets, type WalkTarget } from "../src/walk-use";
 import type { Solid } from "../src/native-geometry";
 
@@ -304,6 +305,41 @@ describe("lights that follow", () => {
     mountKind: "ceiling", penumbra: 0.5, emitterRole: "standard", activeInNormal: true, ...more,
   });
 
+  it.each([false, true])("keeps a queued switch off screen through an emitter rebuild (steady %s)", (steady) => {
+    const scene = new THREE.Scene();
+    const root = new THREE.Group();
+    const lights = new SceneLightingController({ toneMappingExposure: 1 } as unknown as THREE.WebGLRenderer, scene, new THREE.HemisphereLight(), new THREE.DirectionalLight(), new THREE.DirectionalLight(), root, null, new THREE.Color());
+    const rebuild = () => lights.setEmitters([emitter("plain", 0)], true, "standard");
+    const lit = () => {
+      let shining = false;
+      root.traverse((o) => { if (o instanceof THREE.SpotLight && o.intensity > 0) shining = true; });
+      return shining;
+    };
+    let on = false;
+    const walk = new WalkLighting(scene, {
+      mood: () => ({ flicker: 0, flashlight: null }),
+      relight: () => {},
+      lamps: (levels) => lights.setLampLevels(levels),
+      switched: (ids) => lights.setEmitterStates(() => on ? "on" : "off", ids, true, "standard"),
+    });
+    rebuild();
+    expect(lit()).toBe(true);
+    walk.setSteady(steady);
+    walk.start();
+    const ids = new Set(["plain"]);
+    walk.switch(ids);
+    walk.step(0.01);
+    expect(lit()).toBe(false);
+    on = true;
+    walk.switch(ids);
+    walk.step(steady ? 0.9 : 0.1);
+    rebuild();
+    expect(lit()).toBe(false);
+    walk.step(0.11);
+    expect(lit()).toBe(true);
+    walk.dispose();
+  });
+
   it("goes dark without changing how many lights there are, and a battery takes over when power is lost", () => {
     const root = new THREE.Group();
     const lights = new SceneLightingController({ toneMappingExposure: 1 } as unknown as THREE.WebGLRenderer, new THREE.Scene(), new THREE.HemisphereLight(), new THREE.DirectionalLight(), new THREE.DirectionalLight(), root, null, new THREE.Color());
@@ -342,5 +378,26 @@ describe("lights that follow", () => {
     expect(root.children[0]).toBe(drawn);
     lights.setEmitterStates(null, null, true, "standard");
     expect(total()).toBeCloseTo(full);
+  });
+
+  it("covers what glows on a lamp that is off, and leaves one that shines on its battery alone", () => {
+    const root = new THREE.Group();
+    const piece = (material: THREE.Material) => new THREE.Mesh(new THREE.BoxGeometry(), material);
+    const asked: string[] = [];
+    const lights = new SceneLightingController({ toneMappingExposure: 1 } as unknown as THREE.WebGLRenderer, new THREE.Scene(), new THREE.HemisphereLight(), new THREE.DirectionalLight(), new THREE.DirectionalLight(), root, null, new THREE.Color(),
+      (id, material) => { asked.push(id); return id === "bare" ? [] : [piece(material), piece(material)]; });
+    lights.setEmitters([emitter("wall", 0), emitter("bare", 3000), emitter("battery", 6000, { activeInBlackout: true, blackoutScale: 0.3 })], true, "standard");
+    const drawn = () => {
+      const out = { faces: 0, pieces: 0 };
+      root.traverse((o) => { if (o instanceof THREE.Mesh) out[o.geometry instanceof THREE.BoxGeometry ? "pieces" : "faces"]++; });
+      return out;
+    };
+    // Nothing is asked while every lamp is on.
+    expect([asked, drawn()]).toEqual([[], { faces: 3, pieces: 0 }]);
+    lights.setEmitterStates(() => "lost", null, true, "standard");
+    // The one with nothing to cover still gets a dull face.
+    expect([asked, drawn()]).toEqual([["wall", "bare"], { faces: 2, pieces: 2 }]);
+    lights.setEmitterStates(null, null, true, "standard");
+    expect(drawn()).toEqual({ faces: 3, pieces: 0 });
   });
 });

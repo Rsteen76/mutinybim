@@ -1,6 +1,7 @@
 import { GLOBAL_LEVEL, partitionMembers } from "../partition";
+import { readingKinds } from "../elements/reads";
 import { elementReader, slotReaderOf } from "../store";
-import type { BimElement, ElementId, ModelState, Partition, Vec2, ViewElement } from "../types";
+import type { BimElement, ElementId, ModelElementBase, ModelState, Partition, Vec2, ViewElement } from "../types";
 import type { DisciplineDef } from "../disciplines/types";
 import type { PackDigest, PackTier } from "../packs/pin";
 import type { OperatingSchedule, PerformanceCurve } from "../performance";
@@ -112,12 +113,16 @@ export interface OrganizationSettingsEntry {
   readonly typicalCap?: number;
   /** Sheets print black only (a black-only plotter): colours print black, halftone and fills stay grey. Absent: colour. */
   readonly printBlackOnly?: boolean;
+  /** Print drawing text in capitals. Absent keeps the project's lettering as authored. */
+  readonly printCapitals?: boolean;
   /** Individual model element ids locked against edits (move, parameter change, delete). */
   readonly lockedElementIds?: readonly string[];
   /** View categories locked against edits across the model. */
   readonly lockedCategories?: readonly string[];
 }
 
+/** Peers that can save and lay out capital lettering. */
+export const DOCUMENTS_PRINT_CAPITALS_FEATURE = "documents:print_capitals";
 /** Peers that store the project's black-only printing choice (`set_print_black_only`). */
 export const DOCUMENTS_PRINT_BLACK_ONLY_FEATURE = "documents:print_black_only";
 /** Peers that store per-element and per-category locks (`set_element_locks`, `lock_category`). */
@@ -214,8 +219,11 @@ export interface TagStyleEntry {
 /** Peers that store model-wide Text Types (`text_style`) and `TagStyleEntry.mask` / `textStyleId`. */
 export const ANNOTATION_TEXT_STYLES_FEATURE = "annotation:text_styles";
 
+/** Peers that store a Text Type as the default for view titles (`view_title` in `TextStyleEntry.defaultFor`). */
+export const VIEW_TITLE_TEXT_STYLE_FEATURE = "annotation:view_title_style";
+
 /** Drawing label roles that can inherit a model Text Type by default. */
-export const TEXT_STYLE_ROLES = ["part_mark", "link_label", "tag", "dimension", "note", "space_label"] as const;
+export const TEXT_STYLE_ROLES = ["part_mark", "link_label", "tag", "dimension", "note", "space_label", "view_title"] as const;
 export type TextStyleRole = (typeof TEXT_STYLE_ROLES)[number];
 
 /** Whether a Text Type paints an opaque white background behind its letters so crossing linework stays readable. */
@@ -243,6 +251,63 @@ export interface TextStyleEntry {
   /** Drawing roles that inherit this Text Type by default. Each role has at most one default. */
   readonly defaultFor: readonly TextStyleRole[];
   readonly order: number;
+}
+
+/** Peers that store `graphic_style` / `graphic_style_set` organization entries and `ViewProps.graphicStyleSetId`. */
+export const GRAPHIC_STYLES_FEATURE = "drafting:graphic_styles";
+
+/** How a style fills a cut shape. Absent on a style: inherit (leave the drawing as it already is), which is not the same as `transparent`. */
+export const GRAPHIC_FILL_MODES = ["transparent", "opaque", "hatch", "solid"] as const;
+export type GraphicFillMode = (typeof GRAPHIC_FILL_MODES)[number];
+
+/**
+ * One reusable graphical appearance. Every field is optional: an absent field means "do not say", so the drawing
+ * keeps whatever it would have drawn without this style. `transparent` and `opaque` are explicit choices.
+ * Trade-neutral: nothing here names a trade, a material or a drawing role.
+ */
+export interface GraphicStyleEntry {
+  readonly type: "graphic_style";
+  readonly name: string;
+  readonly fill?: GraphicFillMode;
+  /** Hatch pattern id (the drafting hatch list) when `fill` is `hatch`. */
+  readonly hatch?: string;
+  readonly hatchSpacingMm?: number;
+  readonly tone?: "ink" | "halftone" | "screened";
+  /** 0 (black) to 1 (white) grey for `solid`. */
+  readonly grey?: number;
+  /** Pen names from the drawing pens (thin, medium, wide, heavy). */
+  readonly cutPen?: string;
+  readonly projectionPen?: string;
+  readonly linePattern?: string;
+  readonly order?: number;
+}
+
+/** What a binding matches. Element identity only: a binding with neither list never matches. */
+export interface GraphicStyleMatch {
+  /** Exact element `classId` values (`el.classId`). */
+  readonly classIds?: readonly string[];
+  /** Exact element `category` values (`el.category`, for elements that carry one). */
+  readonly elementCategories?: readonly string[];
+}
+
+export interface GraphicStyleBinding {
+  readonly match: GraphicStyleMatch;
+  /** Organization id of a `graphic_style` entry. */
+  readonly styleId: string;
+}
+
+/**
+ * An immutable, versioned list of bindings. A view opts in by naming one set's id (`ViewProps.graphicStyleSetId`).
+ * Editing means writing a new set (higher `version`, `supersedes` the old id); views keep drawing with the id they name.
+ */
+export interface GraphicStyleSetEntry {
+  readonly type: "graphic_style_set";
+  readonly name: string;
+  readonly version: number;
+  readonly supersedes?: string;
+  /** First matching binding wins. */
+  readonly bindings: readonly GraphicStyleBinding[];
+  readonly order?: number;
 }
 
 /**
@@ -323,6 +388,8 @@ export type OrganizationEntry =
   | OrganizationSettingsEntry
   | TagStyleEntry
   | TextStyleEntry
+  | GraphicStyleEntry
+  | GraphicStyleSetEntry
   | AddonSetupEntry
   | DisciplineSetupEntry
   | ProjectParameterEntry
@@ -340,8 +407,10 @@ export const DEFAULT_PHASE_FILTER_ID = "pf-all";
 export const ORGANIZATION_SETTINGS_ID = "organization-settings";
 export const ORGANIZATION_ROUTING_ZONES_ID = "organization-routing-zones";
 
+const GENERAL_ENTRY: GroupEntry = { type: "group", name: "General", color: "#64748b", description: "Everything not put in another group.", locked: false, defaultVisibility: "show", order: 0 };
+
 export const DEFAULT_GROUPS: ReadonlyArray<{ readonly id: string; readonly entry: GroupEntry }> = [
-  { id: DEFAULT_GROUP_ID, entry: { type: "group", name: "General", color: "#64748b", description: "Everything not put in another group.", locked: false, defaultVisibility: "show", order: 0 } },
+  { id: DEFAULT_GROUP_ID, entry: GENERAL_ENTRY },
   { id: "grp-existing", entry: { type: "group", name: "Existing to remain", color: "#a16207", description: "Existing work that stays.", locked: false, defaultVisibility: "show", order: 1 } },
   { id: "grp-new", entry: { type: "group", name: "New work", color: "#2563eb", description: "Work this project adds.", locked: false, defaultVisibility: "show", order: 2 } },
   { id: "grp-demolition", entry: { type: "group", name: "Demolition", color: "#dc2626", description: "Work this project removes.", locked: false, defaultVisibility: "show", order: 3 } },
@@ -439,6 +508,9 @@ export interface Organization {
   readonly tagStyleById: ReadonlyMap<string, Resolved<TagStyleEntry>>;
   readonly textStyles: readonly Resolved<TextStyleEntry>[];
   readonly textStyleById: ReadonlyMap<string, Resolved<TextStyleEntry>>;
+  /** Stored graphic styles and style sets (none unless a peer wrote them). Read by `drawing/graphic-style.ts`. */
+  readonly graphicStyleById: ReadonlyMap<string, Resolved<GraphicStyleEntry>>;
+  readonly graphicStyleSetById: ReadonlyMap<string, Resolved<GraphicStyleSetEntry>>;
   /** Active group and phase, falling back to the defaults if theirs was removed. */
   readonly activeGroupId: string;
   readonly activePhaseId: string;
@@ -446,6 +518,7 @@ export interface Organization {
   readonly typicalCap: number;
   /** Sheets print black only (the project's choice; false: colour). */
   readonly printBlackOnly: boolean;
+  readonly printCapitals: boolean;
   /** Individually locked element ids. */
   readonly lockedElementIds: ReadonlySet<string>;
   /** Locked view categories across the model. */
@@ -502,7 +575,7 @@ function merge<E extends OrganizationEntry>(defaults: ReadonlyArray<{ id: string
 }
 
 function order(entry: OrganizationEntry): number {
-  return "order" in entry ? entry.order : 0;
+  return ("order" in entry ? entry.order : undefined) ?? 0;
 }
 
 /**
@@ -511,10 +584,14 @@ function order(entry: OrganizationEntry): number {
  * element record.
  */
 export function organizationOf(model: Pick<ModelState, "elements" | "connections">): Organization {
-  const cached = cache.get(model.elements);
+  const known = cache.get(model.elements);
+  if (known) return known;
+  // Asked of a view that notes what is read: it notes the kind, and the model's own answer serves.
+  const elements = readingKinds(model.elements, ["organization"]);
+  const cached = cache.get(elements);
   if (cached) return cached;
   const stored = new Map<string, OrganizationElementRecord>();
-  for (const el of partitionMembers(model, (p) => p.zone === ORGANIZATION_ZONE)) {
+  for (const el of partitionMembers({ elements, connections: model.connections }, (p) => p.zone === ORGANIZATION_ZONE)) {
     if (el.kind === "organization") stored.set(el.id, el);
   }
   const groups = merge(DEFAULT_GROUPS, stored, "group");
@@ -537,10 +614,13 @@ export function organizationOf(model: Pick<ModelState, "elements" | "connections
     tagStyleById: new Map(tagStyles.map((s) => [s.id, s])),
     textStyles,
     textStyleById: new Map(textStyles.map((s) => [s.id, s])),
+    graphicStyleById: new Map(merge<GraphicStyleEntry>([], stored, "graphic_style").map((s) => [s.id, s])),
+    graphicStyleSetById: new Map(merge<GraphicStyleSetEntry>([], stored, "graphic_style_set").map((s) => [s.id, s])),
     activeGroupId: groupById.has(settings.activeGroupId) ? settings.activeGroupId : DEFAULT_GROUP_ID,
     activePhaseId: phaseIndex.has(settings.activePhaseId) ? settings.activePhaseId : (phases[phases.length - 1]?.id ?? DEFAULT_PHASE_ID),
     typicalCap: settings.typicalCap ?? DEFAULT_TYPICAL_CAP,
     printBlackOnly: settings.printBlackOnly === true,
+    printCapitals: settings.printCapitals === true,
     lockedElementIds: new Set(settings.lockedElementIds ?? []),
     lockedCategories: new Set(settings.lockedCategories ?? []),
     addons: merge<AddonSetupEntry>([], stored, "addon"),
@@ -580,6 +660,28 @@ export function carryOrganization(from: Readonly<Record<string, BimElement>>, to
   cache.set(to, org);
 }
 
+/**
+ * Base fields for rebuilding the same element from a new specification.
+ * A replacement is an edit. Keep its explicit group, phases, attribution
+ * and work partition, without carrying over obsolete geometry or values.
+ * A supplied level follows the rebuilt geometry. Creation and version
+ * increments still belong to the ordinary command and commit paths.
+ */
+export function rebuiltElementBase(id: ElementId, previous: ModelElementBase | undefined, placement?: Partition): ModelElementBase {
+  if (previous && previous.id !== id) throw new Error("Cannot rebuild an element from another element's record.");
+  const partition = placement && previous?.partition
+    ? { ...previous.partition, level: placement.level }
+    : placement ?? previous?.partition;
+  return {
+    id, version: previous?.version ?? 0, authoredRev: previous?.authoredRev ?? {},
+    ...(partition ? { partition } : {}),
+    ...(previous?.sourceNotice !== undefined ? { sourceNotice: previous.sourceNotice } : {}),
+    ...(previous?.groupId !== undefined ? { groupId: previous.groupId } : {}),
+    ...(previous?.phaseCreated !== undefined ? { phaseCreated: previous.phaseCreated } : {}),
+    ...(previous?.phaseDemolished !== undefined ? { phaseDemolished: previous.phaseDemolished } : {}),
+  };
+}
+
 /** Kinds that are not model content: they belong to no group and no phase. */
 const UNORGANIZED_KINDS: ReadonlySet<BimElement["kind"]> = new Set([
   "view",
@@ -609,7 +711,7 @@ export function groupIdOf(org: Organization, el: BimElement): string {
 
 /** The element's group record. */
 export function groupOf(org: Organization, el: BimElement): Resolved<GroupEntry> {
-  return org.groupById.get(groupIdOf(org, el)) ?? org.groups[0] ?? { id: DEFAULT_GROUP_ID, entry: DEFAULT_GROUPS[0]!.entry, builtIn: true };
+  return org.groupById.get(groupIdOf(org, el)) ?? org.groups[0] ?? { id: DEFAULT_GROUP_ID, entry: GENERAL_ENTRY, builtIn: true };
 }
 
 export function phaseCreatedOf(org: Organization, el: BimElement): string {
@@ -651,6 +753,24 @@ export function phasesCoexist(org: Organization, a: BimElement, b: BimElement): 
   const ca = org.phaseIndex.get(phaseCreatedOf(org, a)) ?? 0;
   const cb = org.phaseIndex.get(phaseCreatedOf(org, b)) ?? 0;
   return lastStandingPhase(org, a, ca) >= cb && lastStandingPhase(org, b, cb) >= ca;
+}
+
+/**
+ * Phases to give a new element that must stand exactly while both owners do.
+ * Check coexistence first: demolition in a phase normally precedes new work,
+ * but a temporary owner both starts and ends in that phase.
+ */
+export function sharedPhases(org: Organization, a: BimElement, b: BimElement): { phaseCreated: string; phaseDemolished: string | null } | null {
+  if (!isOrganized(a) || !isOrganized(b) || !phasesCoexist(org, a, b)) return null;
+  const startA = phaseCreatedOf(org, a);
+  const startB = phaseCreatedOf(org, b);
+  const endA = phaseDemolishedOf(org, a);
+  const endB = phaseDemolishedOf(org, b);
+  const index = (id: string) => org.phaseIndex.get(id) ?? 0;
+  return {
+    phaseCreated: index(startA) >= index(startB) ? startA : startB,
+    phaseDemolished: endA === null || (endB !== null && index(endB) < index(endA)) ? endB : endA,
+  };
 }
 
 /** Last phase in which the element stands during new work. Temporary work stands in its creation phase. */
@@ -713,7 +833,7 @@ export interface DisplayContext {
   readonly followPlannedPhase?: boolean;
 }
 
-export function displayContextOf(view: ViewElement | null | undefined): DisplayContext {
+export function displayContextOf(view: Pick<ViewElement, "props"> | null | undefined): DisplayContext {
   const props = view?.props;
   return {
     ...(props?.phaseId ? { phaseId: props.phaseId } : {}),

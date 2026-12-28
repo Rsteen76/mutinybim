@@ -174,6 +174,10 @@ to change the default ports of 3095 and 3397.
 Find `linked-wall-receptacle` with `bim_script_reference`. Check and preview
 its source on a fresh demo. Expect one duplex at station 533.25 mm on the
 partition west of the building on E-101. The existing R-IFC sits at 1066 mm.
+Preview with `clashes: { scope: "touched", types: ["hard"] }`. A part seated
+on a linked wall face is no clash with that wall while its body stays inside
+it, so expect no finding against the Studio divider. A body that comes out of
+the wall, and any other linked element it meets, is still reported.
 A script calling `ctx.model.snapToLinkedWall` at R-IFC with `cutZMm: 1219.2`
 should return the same wall and station. Requesting 1300 mm should return
 `null`. This fixture supplies script geometry only. The editor's live link
@@ -228,10 +232,13 @@ models, so use the script there.
 
 Every change asks you before it lands. The server asks through your
 assistant (MCP elicitation): you see what will land and approve or decline;
-the assistant cannot answer for you. If your assistant cannot ask (it does
-not support elicitation), changes are refused in words and nothing lands.
-`--approve auto` lands changes without asking; use it only for a local demo
-on your own computer.
+the assistant cannot answer for you. You have 30 minutes to answer a change to
+the model, and one minute to answer a part type save. If the box closes before
+you answer, nothing lands and nothing is declined, and a later answer does
+nothing: ask your assistant to send the same request again. If your assistant
+cannot ask (it does not support elicitation), changes are refused in words and
+nothing lands. `--approve auto` lands changes without asking; use it only for a
+local demo on your own computer.
 
 ### Where scripts run
 
@@ -347,9 +354,12 @@ above Level 1 with a script."* It does this:
 If the model moved between the preview and the approval, the apply answers
 `stale_preview` and nothing lands; the assistant runs the preview again. A
 branch rebased after the preview answers the same way, because a rebase numbers
-its revisions again. `apply_with.args` carries `branch_start` to tell. If
+its revisions again. `apply_with.args` carries `branch_start` to tell, and
+`private_notes` to say whether the preview read the model's internal notes. If
 the assistant changed the call itself (say, rewrote the label), the apply is
 refused and names the field; sending `apply_with.args` unchanged lands it.
+An assistant that connected before a server update can send a new field as text
+(`"true"` for `true`); it counts as the same call.
 This exact sequence runs in CI
 (`packages/bim-mcp/__tests__/oss-local-end-to-end.test.ts`).
 
@@ -379,6 +389,10 @@ While you walk a model in a meeting, press `/` or choose **Ask your assistant**
 and type what you want changed. Your own connected assistant gets your words,
 where you stand and what you look at. Everyone signed in to the meeting sees
 what you asked and how it is going. You need to be able to edit the project.
+
+Until an assistant has taken up your first request, the panel says what asking
+is. If you have none connected to the hosted app, it links to the page where you
+connect one.
 
 Your assistant has to be listening. If it isn't, the meeting says so and gives
 you a message to paste into it. To listen, an assistant calls
@@ -630,6 +644,38 @@ renderMcpJson("https://your-host.example/bim");  // mcp.json for your server
 The tool server in this repository (section 1) serves the core pack. The
 other packs in the catalogue are served today by host applications that
 embed MutinyBIM; they move into this repository as tool server packs.
+
+### Install it as a plugin
+
+The plugin connects your assistant to `https://app.mutinybim.com/mcp` and
+teaches it how to work with a model. You sign in to MutinyBIM the first time
+it connects.
+
+**Claude Code**
+
+```bash
+claude plugin marketplace add permitzip/mutinybim
+claude plugin install mutinybim@mutinybim
+```
+
+This installs the core skill only. If you already added the server with
+`claude mcp add`, remove that entry with `claude mcp remove mutinybim` so the
+connection isn't listed twice.
+
+**Codex**
+
+```bash
+codex plugin marketplace add permitzip/mutinybim
+codex plugin add mutinybim@mutinybim
+```
+
+**Cursor** reads `.cursor-plugin/marketplace.json` at the root of this
+repository.
+
+The marketplace files are `.claude-plugin/marketplace.json`,
+`.agents/plugins/marketplace.json` and `.cursor-plugin/marketplace.json`.
+`packages/bim-plugin/__tests__/marketplace-files.test.ts` fails if one of them
+stops matching the package.
 
 ## Coming next
 

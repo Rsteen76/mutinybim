@@ -6,12 +6,13 @@
  * exactly as if the file weren't there.
  */
 import {
-  DEFAULT_SETTINGS, asRevision, executeCommand, importedBodiesEpoch, loadMeshFiles, meshFileBodies, meshFileLoaded, meshFileOf,
+  DEFAULT_SETTINGS, asElementId, asRevision, executeCommand, importedBodiesEpoch, loadMeshFiles, meshFileBodies, meshFileLoaded, meshFileOf,
   buildSheetBaseScene, meshFilePartModel, meshFileRecord, partMesh, setOpenModel, withModelInForce,
-  type Command, type ModelState, type PartTypeDefinition, type PartTypeElement,
+  type Command, type ModelState, type PartInstance, type PartTypeDefinition, type PartTypeElement,
 } from "../src";
 import { elementSolid } from "../src/drawing/solids";
 import { extractExportScene } from "../src/export/mesh-scene";
+import { travelObstacles } from "../src/part-model/travel-obstacles";
 import { withDefaultModelStatePacks, withModelPacks, withModelStatePacks, withPackSet, BUILTIN_PACK_SET } from "../src/packs";
 
 /** A closed four-sided solid, `size` mm on its edges. */
@@ -163,7 +164,11 @@ it("the key is as short with 300 files as with one: the 3D view builds it for ev
   expect(key()).not.toBe(one);
 });
 
-it("a sheet drawn before its file arrives is drawn again with the shape, and kept after that", () => {
+it.each([
+  ["for its model", () => meshFileBodies.add("m-owner", priv.info.digest, priv.bytes)],
+  // The first file here that every model has: none of them holds one of its own.
+  ["for every model", () => meshFileBodies.share(priv.info.digest, priv.bytes)],
+])("a sheet drawn before its file arrives %s is drawn again with the shape, and kept after that", (_, arrive) => {
   let m = owner;
   for (const command of [
     { type: "create_view", viewId: "v1", name: "Plan", viewType: "floor_plan", crop: { min: { x: -2000, y: -2000 }, max: { x: 3000, y: 3000 } }, props: { level: "Level 1", scale: 50 } },
@@ -177,8 +182,33 @@ it("a sheet drawn before its file arrives is drawn again with the shape, and kep
   const sheet = () => buildSheetBaseScene(m, "s1", { projectName: "Test" });
   const without = sheet();
   expect(sheet()).toBe(without);
-  meshFileBodies.add("m-owner", priv.info.digest, priv.bytes);
+  expect(arrive()).toBeNull();
   const drawn = sheet();
   expect(drawn.primitives.length).toBeGreaterThan(without.primitives.length);
   expect(sheet()).toBe(drawn);
+});
+
+it("a part whose file isn't loaded is in the way at the size its record says, and nowhere else", () => {
+  const { min, max } = priv.info.bounds;
+  const part = owner.elements.p1 as PartInstance;
+  const near = (x: number) => travelObstacles(owner, { ...part, id: asElementId("mover") }, { min: [part.position.x + min[0] + x, part.position.y + min[1], min[2]], max: [part.position.x + max[0] + x, part.position.y + max[1], max[2]] });
+  expect(near(0)).toEqual([{ id: "p1" }]);
+  expect(near(5 * (max[0] - min[0]) + 5000)).toEqual([]);
+});
+
+it("a file for figures of no building leaves drawings made so far as they are, and is found only by name", () => {
+  const close = meshFileBodies.open(owner.modelId), closeApart = meshFileBodies.open("figures", { apart: true });
+  const before = importedBodiesEpoch();
+  expect(meshFileBodies.add("figures", priv.info.digest, priv.bytes)).toBeNull();
+  expect(importedBodiesEpoch()).toBe(before);
+  const def = definitionOf(owner);
+  expect(withModelInForce("figures", () => partMesh(def)?.indices.length)).toBe(12);
+  expect(withModelInForce(owner.modelId, () => meshFileLoaded(def))).toBe(false);
+  // The same file for a building does redraw it.
+  expect(meshFileBodies.add(owner.modelId, priv.info.digest, priv.bytes)).toBeNull();
+  expect(importedBodiesEpoch()).not.toBe(before);
+  const after = importedBodiesEpoch();
+  closeApart();
+  expect(importedBodiesEpoch()).toBe(after);
+  close();
 });

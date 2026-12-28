@@ -1,9 +1,12 @@
 'use client'
 
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import X from 'lucide-react/icons/x'
 import { walkGameStartles, walkRoleOf, type UnitSystem, type WalkGame, type WalkGameRoleReport, type WalkGameStatus } from '@permitzip/bim-kernel'
 import { Alert, AlertDescription, AlertTitle, Badge, Button, Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle, Switch } from '@permitzip/bim-ui'
 import type { ModelViewer3D, WalkGameControls, WalkGameView } from '@permitzip/bim-viewer-3d'
+import type { WalkGames as Games } from './walk/use-walk-games'
+import { useWalkControlsHidden } from './walk-controls-hidden'
 
 const MM_PER_FT = 304.8
 
@@ -53,6 +56,64 @@ function RoleTable({ roles, units }: { readonly roles: readonly WalkGameRoleRepo
   )
 }
 
+/** One round of a game with several ways to win it, as it ended. */
+interface Tried { readonly way: string; readonly status: WalkGameStatus }
+
+/** What each round took, one under the other: the same job done on the roof and from inside. */
+function TriedTable({ tried }: { readonly tried: readonly Tried[] }) {
+  const counters = tried[0]?.status.counters.filter((c) => c.label) ?? []
+  const cell = 'py-1 pl-3 text-right tabular-nums'
+  return (
+    <table className="w-full text-xs" data-testid="walk-game-tried">
+      <thead className="text-(--mutiny-muted)">
+        <tr>
+          <th scope="col" className="py-1 text-left font-medium">How</th>
+          {counters.map((c) => <th key={c.id} scope="col" className="py-1 pl-3 text-right font-medium">{c.label}</th>)}
+          <th scope="col" className="py-1 pl-3 text-right font-medium">Time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {tried.map(({ way, status }, i) => (
+          // Rounds only ever join the end.
+          <tr key={i} className="border-t border-(--mutiny-border)">
+            <th scope="row" className="break-words py-1 text-left font-medium">{way}</th>
+            {counters.map((c) => <td key={c.id} className={cell}>{status.counters.find(({ id }) => id === c.id)?.value ?? 0}</td>)}
+            <td className={cell}>{clockText(status.elapsedSeconds)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+type Stops = NonNullable<WalkGameStatus['stops']>
+
+/** The list as text, with what is in the way by id, for whoever fixes the design from it. */
+export function stopsText(stops: Stops): string {
+  return stops.map(({ say, elementIds = [], elementsMore, foundAtSeconds, checked }) => `- ${say}${checked === false || foundAtSeconds !== null ? '' : ' (nobody tried it)'}${elementIds.length > 0 ? ` In the way: ${elementIds.join(', ')}${elementsMore ? ` and ${elementsMore} more` : ''}.` : ''}`).join('\n')
+}
+
+function StopList({ stops }: { readonly stops: Stops }) {
+  const [copied, setCopied] = useState(false)
+  const lists = [
+    ['What stopped you', stops.filter((s) => s.checked !== false && s.foundAtSeconds !== null)],
+    ['Also in the way, and not tried', stops.filter((s) => s.checked !== false && s.foundAtSeconds === null)],
+    // Neither passed nor failed.
+    ["Couldn't be checked", stops.filter((s) => s.checked === false)],
+  ] as const
+  return (
+    <div className="flex flex-col gap-2 text-xs" data-testid="walk-game-stops">
+      {lists.map(([heading, list]) => list.length > 0 && (
+        <section key={heading} aria-label={heading}>
+          <h4 className="font-medium">{heading}</h4>
+          <ul className="list-disc pl-4">{list.map((s) => <li key={s.id} className="break-words">{s.say}</li>)}</ul>
+        </section>
+      ))}
+      <Button size="sm" variant="ghost" className="self-start" onClick={() => { void navigator.clipboard?.writeText(stopsText(stops)).then(() => setCopied(true), () => setCopied(false)) }}>{copied ? 'Copied' : 'Copy this list'}</Button>
+    </div>
+  )
+}
+
 /** Everyone's own score, best first, in a game that keeps people's apart: "You", or their role and which of several they were. */
 function standingsOf({ each = {}, roles }: WalkGameStatus, seat: string | null) {
   return Object.entries(each).map(([id, own]) => {
@@ -83,7 +144,7 @@ function Standings({ people, counters }: { readonly people: ReturnType<typeof st
   )
 }
 
-function Playing({ view, softer, onPlay, onEnd }: { readonly view: WalkGameView; /** Their own choice of a gentle game, where one can startle. */ readonly softer: ReactNode; readonly onPlay: (() => void) | null; readonly onEnd: () => void }) {
+function Playing({ view, softer, leave, onPlay, onEnd }: { readonly view: WalkGameView; readonly leave: ReactNode; /** Their own choice of a gentle game, where one can startle. */ readonly softer: ReactNode; readonly onPlay: (() => void) | null; readonly onEnd: () => void }) {
   const { status, role, seat, lastPenalty, said, others, waits } = view
   // What this person has of their own, in a game that keeps people's apart.
   const own = seat === null ? undefined : status.each?.[seat]
@@ -132,7 +193,7 @@ function Playing({ view, softer, onPlay, onEnd }: { readonly view: WalkGameView;
         </ul>
         {open.length === 0 && mine.length > 0 && <p>{later > 0 ? 'Waiting for someone else to finish.' : 'All yours are done. Waiting for the others.'}</p>}
         {!quiet && later > 0 && open.length > 0 && <p className="text-xs text-(--mutiny-muted)">{later} more after that</p>}
-        {!quiet && carrying && <p className="text-xs text-(--mutiny-muted)">Carrying: {carrying}. Look down and press E to set it down.</p>}
+        {!quiet && carrying && <p className="text-xs text-(--mutiny-muted)">Carrying: {carrying}. Look down and press E to set down.</p>}
         {/* Always there, so a screen reader hears what is added to it. */}
         <div role="log" aria-label="What people say" className="flex flex-col gap-1">
           {said.map(({ key, text, from }) => <p key={key} className="break-words">{from !== null && <span className="text-(--mutiny-muted)">{from}: </span>}{text}</p>)}
@@ -143,7 +204,7 @@ function Playing({ view, softer, onPlay, onEnd }: { readonly view: WalkGameView;
       {/* Out of sight, not gone: tabbing to it shows it all again. */}
       <CardFooter className={quiet ? 'sr-only' : undefined}>
         {role === null && others > 0 && !waits
-          ? onPlay && <Button size="sm" onClick={onPlay}>Play</Button>
+          ? <>{onPlay && <Button size="sm" onClick={onPlay}>Play</Button>}{leave}</>
           : <Button size="sm" variant="ghost" onClick={onEnd}>{others > 0 ? 'Sit out' : 'Stop game'}</Button>}
       </CardFooter>
     </Card>
@@ -151,7 +212,7 @@ function Playing({ view, softer, onPlay, onEnd }: { readonly view: WalkGameView;
 }
 
 /** The game saved on the open view, while walking: pick a role, play, and see what the run cost each role. Everything a game says is drawn as text. */
-export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: ModelViewer3D; readonly game: WalkGame; /** The view it is saved on, which everyone in the walk plays one round of. */ readonly viewId?: string; readonly units: UnitSystem }) {
+export function WalkGameHud({ viewer, game, viewId, units, onRound, onLeave = null }: { /** Told when a round begins on this screen, and when it is over. */ readonly onRound?: (on: boolean) => void; /** Set when the game was brought into a walk from another view: go on walking without it. */ readonly onLeave?: (() => void) | null; readonly viewer: ModelViewer3D; readonly game: WalkGame; /** The view it is saved on, which everyone in the walk plays one round of. */ readonly viewId?: string; readonly units: UnitSystem }) {
   const [view, setView] = useState<WalkGameView | null>(null)
   /** Choosing a role over a round that ended, which stays everyone's. */
   const [choosing, setChoosing] = useState(false)
@@ -183,12 +244,29 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
   useEffect(() => { controls.current?.gentle(gentle) }, [gentle, viewer, viewId])
 
   const phase = view?.status.phase
+  // Rounds of a game with several ways to win it, to compare. They last as long as the view is open.
+  const [tried, setTried] = useState<readonly Tried[]>([])
+  const ended = useRef(view?.status)
+  ended.current = view?.status
+  useEffect(() => {
+    const status = ended.current
+    if (phase === undefined || phase === 'playing' || !status?.ways) return
+    setTried((before) => [...before, { way: status.ways?.find((w) => w.state === 'done')?.label ?? 'Not done', status }].slice(-6))
+  }, [phase])
   useEffect(() => {
     // The buttons to play again need a cursor.
     if (phase !== undefined && phase !== 'playing') document.exitPointerLock?.()
     // Someone else may begin the next round.
     else setChoosing(false)
   }, [phase])
+
+  const inRound = phase === 'playing'
+  useEffect(() => {
+    if (!inRound) return
+    onRound?.(true)
+    return () => onRound?.(false)
+  }, [inRound, onRound])
+  const leave = onLeave && <Button size="sm" variant="ghost" onClick={onLeave}>Leave</Button>
 
   const begin = (role: string | null) => {
     setChoosing(false)
@@ -204,7 +282,7 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
     </CardContent>
   )
   const end = () => controls.current?.end()
-  const things = game.objectives?.length ?? 0
+  const things = game.objectives?.length ?? 0, ways = game.ways?.length ?? 0
   const playable = game.roles.filter((role) => !role.npc)
   let body
   if (!view || choosing) {
@@ -214,7 +292,7 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
           <CardTitle className="break-words text-base">{game.title}</CardTitle>
           {game.intro && <CardDescription className="break-words">{game.intro}</CardDescription>}
           <CardDescription>
-            {things > 0 && `${things} ${things === 1 ? 'thing' : 'things'} to do${game.timeLimitSeconds ? ` in ${clockText(game.timeLimitSeconds)}` : ''}. `}
+            {things > 0 && `${ways > 1 ? `${ways} ways to do it` : `${things} ${things === 1 ? 'thing' : 'things'} to do`}${game.timeLimitSeconds ? ` in ${clockText(game.timeLimitSeconds)}` : ''}. `}
             {things === 0 && game.timeLimitSeconds && `You have ${clockText(game.timeLimitSeconds)}. `}
             {game.roles.length > 1 && "NPCs play the roles you don't take."}
           </CardDescription>
@@ -229,14 +307,17 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
         <CardFooter>
           {playable.map((role) => <Button key={role.id} size="sm" className="max-w-full" onClick={() => begin(role.id)}><span className="truncate">Play {role.name}</span></Button>)}
           <Button size="sm" variant="outline" onClick={() => begin(null)}>Watch</Button>
+          {leave}
         </CardFooter>
       </Card>
     )
   } else if (view.status.phase === 'playing') {
-    body = <Playing view={view} softer={softer} onPlay={playable[0] ? () => begin(playable[0]?.id ?? null) : null} onEnd={end} />
+    body = <Playing view={view} softer={softer} leave={leave} onPlay={playable[0] ? () => begin(playable[0]?.id ?? null) : null} onEnd={end} />
   } else {
     const { status } = view
     const late = status.objectives.filter((o) => o.late).length
+    const stops = status.stops ?? []
+    const cant = status.phase === 'lost' && status.objectives.some((o) => o.state === 'stopped')
     const slips = status.penalties.filter((p) => p.times > 0)
     const people = standingsOf(status, view.seat)
     const mine = view.seat === null ? undefined : status.each?.[view.seat]?.score
@@ -245,10 +326,12 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
     body = (
       <Card className="pointer-events-auto w-[26rem] max-w-full gap-3 p-4" role="status" data-testid="walk-game-summary">
         <CardHeader>
-          <CardTitle className="break-words text-base">{ENDED[status.phase]}: {status.title}</CardTitle>
+          <CardTitle className="break-words text-base">{cant ? "Can't be done" : ENDED[status.phase]}: {status.title}</CardTitle>
           <CardDescription>{ahead && `${ahead.name} came first. ${mine === undefined ? 'Together they' : 'You'} got `}{mine ?? status.score} points in {clockText(status.elapsedSeconds)}{late > 0 ? ` · ${late} late` : ''}</CardDescription>
         </CardHeader>
         <CardContent>
+          {tried.length > 0 && <TriedTable tried={tried} />}
+          {stops.length > 0 && <StopList stops={stops} />}
           {people.length > 1 && <Standings people={people} counters={status.counters} />}
           {status.objectives.length > 0 && <RoleTable roles={status.roles} units={units} />}
           {slips.length > 0 && <ul className="text-xs text-(--mutiny-muted)">{slips.map((p) => <li key={p.id}>{p.label}: {p.times} × −{p.points}</li>)}</ul>}
@@ -256,6 +339,7 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
         <CardFooter>
           <Button size="sm" onClick={() => begin(view.role)}>{view.role === null ? 'Watch again' : 'Play again'}</Button>
           <Button size="sm" variant="outline" onClick={view.others > 0 ? () => setChoosing(true) : end}>Change role</Button>
+          {leave}
         </CardFooter>
       </Card>
     )
@@ -263,18 +347,41 @@ export function WalkGameHud({ viewer, game, viewId, units }: { readonly viewer: 
   return <div className="max-w-full shrink-0">{body}</div>
 }
 
-/** A saved view, as far as a game on it goes. */
-export type GameView = { readonly id: string; readonly viewType: string; readonly props?: { readonly walkGame?: WalkGame | undefined } | undefined }
+/** The model's games, for someone who walked in from a view without one. It goes away with the walk's keys, or for the rest of this walk. */
+function GameOffer({ games: { offer, pick, dismiss } }: { readonly games: Pick<Games, 'offer' | 'pick' | 'dismiss'> }) {
+  if (useWalkControlsHidden() || offer.length === 0) return null
+  const one = offer.length === 1
+  return (
+    <Card className="pointer-events-auto relative w-64 max-w-full gap-1 p-2" role="region" aria-label={one ? 'A game to play' : 'Games to play'} data-testid="walk-game-offer">
+      {!one && <CardDescription className="px-1 pr-8 text-xs">Games in this model</CardDescription>}
+      <Button size="icon-sm" variant="ghost" className="absolute right-1 top-1" aria-label={one ? 'Hide this game for now' : 'Hide games for now'} onClick={dismiss}><X /></Button>
+      <ul className="flex max-h-48 flex-col gap-1 overflow-y-auto">
+        {offer.map(({ id, props }) => (
+          <li key={id} className={one ? 'flex items-center gap-2 pr-8' : 'flex items-center gap-2'}>
+            <span className="min-w-0 flex-1 line-clamp-2 break-words px-1 text-sm" title={props?.walkGame?.title}>{props?.walkGame?.title}</span>
+            <Button size="sm" variant="outline" aria-label={`Play ${props?.walkGame?.title ?? ''}`} onClick={() => pick(id)}>Play</Button>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  )
+}
 
-/**
- * The game to play on this walk: the open view's, or else the one others in
- * the walk are playing. Whoever is in the walk is in the game, whichever view
- * they walked in from.
- */
-export function WalkGames({ viewer, view, views, units }: { readonly viewer: ModelViewer3D; readonly view: GameView | null; readonly views: readonly GameView[]; readonly units: UnitSystem }) {
-  const [played, setPlayed] = useState<string | null>(null)
-  useEffect(() => viewer.onWalkRound?.(setPlayed), [viewer])
-  const found = view?.viewType === 'three_d' && view.props?.walkGame ? view : views.find((v) => v.id === played && v.viewType === 'three_d')
-  const game = found?.props?.walkGame
-  return found && game ? <WalkGameHud key={found.id} viewer={viewer} game={game} viewId={found.id} units={units} /> : null
+/** The game on this screen and, while no round of it is on, the others this model has. Which game that is, `useWalkGames` says. */
+export function WalkGames({ viewer, games, units }: { readonly viewer: ModelViewer3D; readonly games: Games; readonly units: UnitSystem }) {
+  const { on, pick, leave } = games
+  const game = on?.props?.walkGame
+  const viewId = on?.id
+  const [inRound, setInRound] = useState(false)
+  const onRound = useCallback((began: boolean) => {
+    setInRound(began)
+    // Whoever is in a round stays in it, whatever others start.
+    if (began && viewId !== undefined) pick(viewId)
+  }, [pick, viewId])
+  return (
+    <>
+      {on && game && <WalkGameHud key={on.id} viewer={viewer} game={game} viewId={on.id} units={units} onRound={onRound} onLeave={leave} />}
+      {!(on && inRound) && <GameOffer games={games} />}
+    </>
+  )
 }

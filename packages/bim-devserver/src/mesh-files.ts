@@ -9,7 +9,7 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { CONTENT_DIGEST_RE, encodeMeshFile, meshFileBodies, meshFileKey, type MeshFileStore } from "@permitzip/bim-kernel";
+import { CONTENT_DIGEST_RE, isVisualFile, meshFileBodies, meshFileKey, type MeshFileStore } from "@permitzip/bim-kernel";
 
 export const MESH_FILES_ROUTE = "/api/local/mesh-files/";
 
@@ -28,8 +28,7 @@ export function localMeshFiles(dir: string): LocalMeshFiles {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     // The Showcase's, which its build makes in memory: the same bytes, written again.
-    const loaded = meshFileBodies.exactMesh(null, digest);
-    return loaded ? encodeMeshFile(loaded.positions, loaded.indices) : null;
+    return meshFileBodies.file(null, digest);
   };
   return {
     get,
@@ -43,8 +42,8 @@ export function localMeshFiles(dir: string): LocalMeshFiles {
         await writeFile(part, bytes);
         await rename(part, file);
       }
-      // This process draws and exports that model from it too.
-      if (!meshFileBodies.has(modelId, digest)) {
+      // This process draws and exports that model from it too, unless it is only how a part looks from near by.
+      if (!isVisualFile(bytes) && !meshFileBodies.has(modelId, digest)) {
         const why = meshFileBodies.add(modelId, digest, bytes);
         if (why) console.error("[bim-devserver/mesh-files] a stored mesh file couldn't be loaded", { digest, why });
       }

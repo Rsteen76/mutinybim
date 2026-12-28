@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { BimElement } from "@permitzip/bim-kernel";
+import { elementsOfKind, type BimElement } from "@permitzip/bim-kernel";
 import type { PackParameterSet } from "@permitzip/bim-pack/runtime";
 import { z } from "zod";
+import { parseCfsDesignation } from "../cfs/cfs-section";
 import { headerOf, lumberOf } from "../wood-framing/wall-framing-members";
 import type { FloorJoistOverride, FloorStock } from "./floor-framing-members";
 
@@ -42,6 +43,8 @@ export const FLOOR_KEYS = {
   blockingRows: "struct.floor_blocking_rows_mm",
   bridgingRows: "struct.floor_bridging_rows_mm",
   joists: "struct.floor_joist_overrides",
+  cantilevers: "struct.floor_cantilevers",
+  curvedRim: "struct.floor_curved_rim",
   saved: "struct.floor_framing_saved",
 } as const;
 export const FLOOR_TEXT_MAX = 400;
@@ -60,9 +63,9 @@ const count = (key: string, label: string, description: string, property: string
 export function floorFramingParameters(): PackParameterSet["parameters"] {
   return [
     { ...text(FLOOR_KEYS.floor, "Framed floor", "Element id of the floor (slab) this framing frames. Its holes are the framed openings.", "FramedFloor", 80), copyReference: "elementId" },
-    text(FLOOR_KEYS.joistSize, "Joist size", "Nominal sawn joist size as the engineer states it (2x10). Leave empty for an engineered joist and state it in Joist product.", "JoistSize", 20),
+    text(FLOOR_KEYS.joistSize, "Joist size", "Nominal sawn joist size as the engineer states it (2x10), or a cold-formed steel C-section (1000S162-54). Leave empty for an engineered joist and state it in Joist product.", "JoistSize", 20),
     text(FLOOR_KEYS.joistProduct, "Joist product", "An engineered joist as its maker describes it, JSON: kind (i_joist, lvl, lsl, psl, glulam), label, manufacturer, series, width_mm, depth_mm. Geometry only: no capacity is read from it.", "JoistProduct"),
-    text(FLOOR_KEYS.rimSize, "Rim size", "Rim and band joist size. Unset: the joist stock.", "RimSize", 20),
+    text(FLOOR_KEYS.rimSize, "Rim size", "Rim and band joist size, or steel track (1000T125-54). Unset: the joist stock.", "RimSize", 20),
     { key: FLOOR_KEYS.spacing, label: "Joist spacing", classes: CLASSES, valueType: "quantity", kind: "length", unit: "mm", group: GROUP, description: "Joist spacing, centre to centre, as the engineer states it.", ifc: pset("JoistSpacing") },
     { key: FLOOR_KEYS.direction, label: "Joist direction", classes: CLASSES, valueType: "quantity", kind: "dimensionless", unit: "1", group: GROUP, description: "The direction the joists run in plan, degrees counter-clockwise from the model's x axis. Never inferred.", ifc: pset("JoistDirection") },
     { key: FLOOR_KEYS.layoutFrom, label: "Layout from", classes: CLASSES, valueType: "choice", choices: ["min", "max"], group: GROUP, description: "The side the joist layout is counted from: min is the edge to the right looking along the joists. Unset: min.", ifc: pset("LayoutFrom") },
@@ -71,11 +74,13 @@ export function floorFramingParameters(): PackParameterSet["parameters"] {
     text(FLOOR_KEYS.girders2, "Girders (2)", "More girders, as in the first girders field.", "Girders2"),
     count(FLOOR_KEYS.headerPlies, "Header plies", "Plies of joist stock in each header across a floor opening, as the engineer states it.", "HeaderPlies"),
     count(FLOOR_KEYS.trimmerPlies, "Trimmer plies", "Plies of joist stock in each trimmer beside a floor opening, as the engineer states it.", "TrimmerPlies"),
-    text(FLOOR_KEYS.openings, "Opening overrides", "Per-opening changes, JSON keyed by hole (hole1 is the floor's first hole): header_plies, trimmer_plies.", "OpeningOverrides"),
+    text(FLOOR_KEYS.openings, "Opening overrides", "Per-opening changes, JSON keyed by hole (hole1 is the floor's first hole): header_plies, trimmer_plies, follow (true: headers follow an opening's own angled edges, inside the square frame round it).", "OpeningOverrides"),
     { key: FLOOR_KEYS.blockingAtSupports, label: "Blocking at supports", classes: CLASSES, valueType: "choice", choices: ["yes", "no"], group: GROUP, description: "Solid blocking over each interior support and girder, where the engineer specifies it. Unset: no.", ifc: pset("BlockingAtSupports") },
     text(FLOOR_KEYS.blockingRows, "Blocking rows", "Rows of solid blocking, JSON list of distances along the joists (mm) from the floor's start edge.", "BlockingRows"),
     text(FLOOR_KEYS.bridgingRows, "Bridging rows", "Rows of bridging, JSON list of distances along the joists (mm) from the floor's start edge.", "BridgingRows"),
     text(FLOOR_KEYS.joists, "Joist overrides", "Per-joist changes, JSON keyed by layout number (J5 is 5): double, skip.", "JoistOverrides"),
+    text(FLOOR_KEYS.cantilevers, "Cantilevers", "Supports the joists run over to a free end, JSON keyed by the wall, beam or girder id: the least distance (mm) each joist runs back from it uncut (its backspan). Unset: an end over no support is a missing support.", "Cantilevers"),
+    { key: FLOOR_KEYS.curvedRim, label: "Curved rim", classes: CLASSES, valueType: "choice", choices: ["segments"], group: GROUP, description: "How the rim along a curved edge is made, as the engineer states it. Segments: straight pieces as the edge is drawn, mitred to each other. Unset: a floor with a curved edge is not framed.", ifc: pset("CurvedRim") },
     text(FLOOR_KEYS.saved, "Saved as parts", "Written when the framing is saved as parts: a digest of what it was worked out from and how many parts were saved.", "SavedAsParts"),
   ];
 }
@@ -97,7 +102,7 @@ export interface FloorGirderSetting {
   readonly postSize: string | null;
   readonly postBaseMm: number | null;
 }
-export interface FloorOpeningOverride { readonly headerPlies?: number; readonly trimmerPlies?: number }
+export interface FloorOpeningOverride { readonly headerPlies?: number; readonly trimmerPlies?: number; /** Headers along the opening's own angled edges. */ readonly follow?: boolean }
 
 export interface FloorFramingSettings {
   readonly joist: FloorStock | null;
@@ -114,6 +119,10 @@ export interface FloorFramingSettings {
   readonly blockingRows: readonly number[];
   readonly bridgingRows: readonly number[];
   readonly joists: Readonly<Record<string, FloorJoistOverride>>;
+  /** Least backspan by support or girder id. Left out when none is stated, so framing saved before still matches. */
+  readonly cantilevers?: Readonly<Record<string, number>>;
+  /** The rim along a curved edge is cut in straight pieces. Left out when not stated. */
+  readonly curvedRim?: true;
 }
 
 export interface SavedFloorFraming { readonly signature: string; readonly count: number }
@@ -153,10 +162,11 @@ const GIRDER = z.strictObject({
 const GIRDERS = z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,15}$/, "a girder id is a letter then up to 15 letters, digits, - or _"), GIRDER);
 const SUPPORTS = z.array(z.string().min(1).max(80)).max(16);
 const ROWS = z.array(finite.positive()).max(12);
-const OPENING = z.strictObject({ header_plies: z.number().int().min(1).max(4).optional(), trimmer_plies: z.number().int().min(1).max(4).optional() });
+const OPENING = z.strictObject({ header_plies: z.number().int().min(1).max(4).optional(), trimmer_plies: z.number().int().min(1).max(4).optional(), follow: z.boolean().optional() });
 const OPENINGS = z.record(z.string().regex(/^hole[1-9][0-9]*$/, "keys are hole1, hole2, …"), OPENING);
 const JOIST = z.strictObject({ double: z.boolean().optional(), skip: z.boolean().optional() });
 const JOISTS = z.record(z.string().regex(/^[1-9][0-9]*$/, "keys are joist layout numbers"), JOIST);
+const CANTILEVERS = z.record(z.string().min(1).max(80), finite.positive().max(20_000));
 const SAVED = z.looseObject({ signature: z.string(), count: z.number().int().nonnegative() });
 
 /** Parse one stored JSON text value with its schema; the problem in words, naming the field. */
@@ -186,6 +196,18 @@ export function sawnStock(label: string): FloorStock | null {
   return { label: h.label, widthMm: h.lumber.thicknessMm, depthMm: h.lumber.depthMm, plies: h.plies, kind: "sawn" };
 }
 
+/**
+ * One joist or rafter: a sawn size, or a cold-formed steel C-section by its designation (1000S162-54). A steel member is drawn as the box around it.
+ * Steel track (1000T125-54) closes the ends of steel joists.
+ */
+export function memberStock(label: string, kinds: readonly ("stud" | "track")[] = ["stud"]): FloorStock | null {
+  const l = lumberOf(label);
+  if (l) return { label: l.label, widthMm: l.thicknessMm, depthMm: l.depthMm, plies: 1, kind: "sawn" };
+  const c = parseCfsDesignation(label);
+  if (!c.ok || !(kinds as readonly string[]).includes(c.shape.kind)) return null;
+  return { label: c.shape.designation, widthMm: c.shape.flangeIn * 25.4, depthMm: c.shape.webIn * 25.4, plies: 1, kind: "cfs" };
+}
+
 const wholeIn = (v: unknown, lo: number, hi: number): number | null => { const n = num(v); return n !== null && Number.isInteger(n) && n >= lo && n <= hi ? n : null; };
 
 export function readFloorSettings(el: BimElement): ReadFloorSettings {
@@ -197,16 +219,14 @@ export function readFloorSettings(el: BimElement): ReadFloorSettings {
   if (joistLabel && product) problems.push("state the joist size or the joist product, not both");
   else if (product) joist = { label: product.label, widthMm: product.width_mm, depthMm: product.depth_mm, plies: 1, kind: product.kind, manufacturer: product.manufacturer, ...(product.series ? { series: product.series } : {}) };
   else if (joistLabel) {
-    const l = lumberOf(joistLabel);
-    if (!l) problems.push(`the joist size "${joistLabel}" is not a sawn size this framing reads (2x6 to 2x12)`);
-    else joist = { label: l.label, widthMm: l.thicknessMm, depthMm: l.depthMm, plies: 1, kind: "sawn" };
+    joist = memberStock(joistLabel);
+    if (!joist) problems.push(`the joist size "${joistLabel}" is not a sawn size (2x6 to 2x12) or steel C-section (1000S162-54) this framing reads`);
   }
   const rimLabel = str(v[FLOOR_KEYS.rimSize]);
   let rim = joist;
   if (rimLabel) {
-    const l = lumberOf(rimLabel);
-    if (!l) problems.push(`the rim size "${rimLabel}" is not a sawn size this framing reads`);
-    rim = l ? { label: l.label, widthMm: l.thicknessMm, depthMm: l.depthMm, plies: 1, kind: "sawn" } : null;
+    rim = memberStock(rimLabel, ["stud", "track"]);
+    if (!rim) problems.push(`the rim size "${rimLabel}" is not a sawn size or steel section this framing reads`);
   }
   const spacing = num(v[FLOOR_KEYS.spacing]);
   if (spacing !== null && !(spacing >= 100 && spacing <= 1220)) problems.push("the joist spacing must be from 100 to 1220 mm");
@@ -231,10 +251,15 @@ export function readFloorSettings(el: BimElement): ReadFloorSettings {
   }
   const openings: Record<string, FloorOpeningOverride> = {};
   for (const [id, o] of Object.entries(readJson(v[FLOOR_KEYS.openings], OPENINGS, "the opening overrides", problems) ?? {})) {
-    openings[id] = { ...(o.header_plies !== undefined ? { headerPlies: o.header_plies } : {}), ...(o.trimmer_plies !== undefined ? { trimmerPlies: o.trimmer_plies } : {}) };
+    openings[id] = { ...(o.header_plies !== undefined ? { headerPlies: o.header_plies } : {}), ...(o.trimmer_plies !== undefined ? { trimmerPlies: o.trimmer_plies } : {}), ...(o.follow ? { follow: true } : {}) };
   }
   const blockingRaw = str(v[FLOOR_KEYS.blockingAtSupports]);
   if (blockingRaw && blockingRaw !== "yes" && blockingRaw !== "no") problems.push(`blocking at supports "${blockingRaw}" must be yes or no`);
+  const curved = str(v[FLOOR_KEYS.curvedRim]);
+  if (curved && curved !== "segments") problems.push(`the curved rim "${curved}" must be segments`);
+  const cantilevers = readJson(v[FLOOR_KEYS.cantilevers], CANTILEVERS, "the cantilevers", problems) ?? {};
+  const supports = readJson(v[FLOOR_KEYS.supports], SUPPORTS, "the supports", problems) ?? [];
+  for (const id of Object.keys(cantilevers)) if (!supports.includes(id) && !girders.some((g) => g.id === id)) problems.push(`the cantilevers name ${id}, which is not a listed support or girder`);
   const savedRaw = str(v[FLOOR_KEYS.saved]);
   const savedProblems: string[] = [];
   let saved: SavedFloorFraming | null = readJson(savedRaw, SAVED, "the saved record", savedProblems);
@@ -248,7 +273,7 @@ export function readFloorSettings(el: BimElement): ReadFloorSettings {
       spacingMm: spacing !== null && spacing >= 100 && spacing <= 1220 ? spacing : null,
       directionDeg: dir,
       layoutFrom: layout === "max" ? "max" : "min",
-      supports: readJson(v[FLOOR_KEYS.supports], SUPPORTS, "the supports", problems) ?? [],
+      supports,
       girders,
       headerPlies: plies(FLOOR_KEYS.headerPlies, "header plies"),
       trimmerPlies: plies(FLOOR_KEYS.trimmerPlies, "trimmer plies"),
@@ -257,6 +282,8 @@ export function readFloorSettings(el: BimElement): ReadFloorSettings {
       blockingRows: readJson(v[FLOOR_KEYS.blockingRows], ROWS, "the blocking rows", problems) ?? [],
       bridgingRows: readJson(v[FLOOR_KEYS.bridgingRows], ROWS, "the bridging rows", problems) ?? [],
       joists: readJson(v[FLOOR_KEYS.joists], JOISTS, "the joist overrides", problems) ?? {},
+      ...(Object.keys(cantilevers).length ? { cantilevers } : {}),
+      ...(curved === "segments" ? { curvedRim: true as const } : {}),
     },
     problems,
     saved,
@@ -296,6 +323,8 @@ export function floorSettingValues(input: {
   readonly blockingRows?: readonly number[];
   readonly bridgingRows?: readonly number[];
   readonly joists?: Readonly<Record<string, FloorJoistOverride>>;
+  readonly cantilevers?: Readonly<Record<string, number>>;
+  readonly curvedRim?: boolean;
 }): { readonly values: Record<string, string | number | null> } | { readonly refused: string } {
   const sorted = <T>(o: Readonly<Record<string, T>>) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
   const r = (n: number) => Math.round(n * 10) / 10;
@@ -312,10 +341,11 @@ export function floorSettingValues(input: {
   }
   if (Object.keys(cur).length) chunks.push(JSON.stringify(cur));
   if (chunks.length > 2) return { refused: "the girders do not fit in the two girder fields: state at most about six" };
-  const openings = Object.fromEntries(Object.entries(sorted(input.openings ?? {})).map(([k, o]) => [k, { ...(o.headerPlies !== undefined ? { header_plies: o.headerPlies } : {}), ...(o.trimmerPlies !== undefined ? { trimmer_plies: o.trimmerPlies } : {}) }]));
+  const openings = Object.fromEntries(Object.entries(sorted(input.openings ?? {})).map(([k, o]) => [k, { ...(o.headerPlies !== undefined ? { header_plies: o.headerPlies } : {}), ...(o.trimmerPlies !== undefined ? { trimmer_plies: o.trimmerPlies } : {}), ...(o.follow ? { follow: true } : {}) }]));
   const p = input.joistProduct;
   const values: Record<string, string | number | null> = {
     [FLOOR_KEYS.floor]: input.floorId,
+    [FLOOR_KEYS.curvedRim]: input.curvedRim ? "segments" : null,
     [FLOOR_KEYS.joistSize]: input.joistSize ?? null,
     [FLOOR_KEYS.joistProduct]: p ? JSON.stringify({ kind: p.kind, label: p.label, manufacturer: p.manufacturer, ...(p.series ? { series: p.series } : {}), width_mm: r(p.widthMm), depth_mm: r(p.depthMm) }) : null,
     [FLOOR_KEYS.rimSize]: input.rimSize ?? null,
@@ -332,7 +362,24 @@ export function floorSettingValues(input: {
     [FLOOR_KEYS.blockingRows]: input.blockingRows?.length ? JSON.stringify(input.blockingRows.map(r)) : null,
     [FLOOR_KEYS.bridgingRows]: input.bridgingRows?.length ? JSON.stringify(input.bridgingRows.map(r)) : null,
     [FLOOR_KEYS.joists]: input.joists && Object.keys(input.joists).length ? JSON.stringify(sorted(input.joists)) : null,
+    [FLOOR_KEYS.cantilevers]: input.cantilevers && Object.keys(input.cantilevers).length ? JSON.stringify(Object.fromEntries(Object.entries(sorted(input.cantilevers)).map(([k, x]) => [k, r(x)]))) : null,
   };
   for (const [k, val] of Object.entries(values)) if (typeof val === "string" && val.length > FLOOR_TEXT_MAX) return { refused: `${k} is ${val.length} characters, over the ${FLOOR_TEXT_MAX}-character limit` };
   return { values };
+}
+
+/** Every floor framing set by the floor it frames, sorted by id: the first frames it. */
+export function floorSetsByFloor(elements: Readonly<Record<string, BimElement>>): Map<string, BimElement[]> {
+  const out = new Map<string, BimElement[]>();
+  // The kind index, reused across revisions: this runs on every edit.
+  for (const el of elementsOfKind(elements, "component")) {
+    if (!isFloorFraming(el)) continue;
+    const id = readFloorSettings(el).floorId;
+    if (!id) continue;
+    const list = out.get(id);
+    if (list) list.push(el);
+    else out.set(id, [el]);
+  }
+  for (const list of out.values()) list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return out;
 }
