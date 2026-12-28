@@ -85,3 +85,33 @@ test("a bounds-only read uses its own hull even on a warm revision grid", () => 
   expect(at(8000, 6000, { ...bounds, hull: [0, 0, 7000, 0, 7000, 4000, 0, 4000] }).floor).toBeNull();
   expect(at(8000, 6000, bounds).floor?.elevationMm).toBe(5200);
 });
+
+test("equal-length partial reads of one linked revision use their own bounds", () => {
+  const left: LinkedSurfaceElement = { ...deck, kind: "slab", globalId: "left", box: [0, 0, 100, 4000, 4000, 200], trianglesMm: undefined };
+  const right: LinkedSurfaceElement = { ...left, globalId: "right", box: [20000, 0, 250, 24000, 4000, 350] };
+  const ask = (element: LinkedSurfaceElement, x: number) => surfacesAt(model, { point: { x, y: 2000 }, elevationMm: 1000 }, [
+    { ...link(element), revision: "equal-partial", partlyRead: true, elements: [element] },
+  ]);
+  expect(ask(left, 2000)).toMatchObject({ floor: { elevationMm: 200, source: { globalId: "left" } } });
+  expect(ask(right, 22000)).toMatchObject({ floor: { elevationMm: 350, source: { globalId: "right" } } });
+  expect(ask(left, 2000)).toMatchObject({ floor: { elevationMm: 200, source: { globalId: "left" } } });
+});
+
+test("a rotated placement and a partial read cannot borrow another placement's warm grid", () => {
+  // Rotate 90 degrees around Z and translate by (20000, 4000) in host mm.
+  const turned: LinkedSurfaceElement = {
+    ...deck, box: [16000, 4000, 4000, 20000, 14000, 5200],
+    trianglesMm: deck.trianglesMm!.map((v, i, xyz) =>
+      i % 3 === 0 ? 20000 - xyz[i + 1]! : i % 3 === 1 ? 4000 + xyz[i - 1]! : v),
+  };
+  const first = { ...link(deck), revision: "rotated", linkId: "first" };
+  const second = { ...first, linkId: "second", elements: [turned] };
+  const ask = (source: LinkedSurfaceSource, x: number, y: number) =>
+    surfacesAt(model, { point: { x, y }, elevationMm: 6000 }, [{ ...source }]);
+  expect(ask(first, 1000, 2000)).toMatchObject({ floor: { elevationMm: 4300 } });
+  expect(ask(second, 18000, 5000)).toMatchObject({ floor: { elevationMm: 4300 } });
+  expect(ask(second, 18000, 9000)).toMatchObject({ floor: null });
+  expect(ask({ ...second, partlyRead: true, elements: [deck] }, 1000, 2000)).toMatchObject({ floor: { elevationMm: 4300 } });
+  expect(ask(second, 18000, 12000)).toMatchObject({ floor: { elevationMm: 5000 } });
+  expect(ask(first, 18000, 5000)).toMatchObject({ floor: null });
+});

@@ -7,7 +7,7 @@ import type { ClassId, ParameterDef } from "./registry/types";
 import type { Discipline, ParamValue, PartInstance, PartTypeElement, Vec2 } from "./types";
 import { dimSchema, PARAM_NAME, type Dim } from "./part-dim";
 import { evaluateFormula, FormulaError, formulaNames, parseFormula, PARTS_FORMULA_INVERSE_TRIG_FEATURE, usesInverseTrig } from "./part-model/formula";
-import { featureMaterials, modelDims, resolvePartModel, supportFeatures } from "./part-model/resolve";
+import { featureBoxes, modelDims, resolvePartModel } from "./part-model/resolve";
 import { apply, boxCorners, modelDims2 } from "./part-model/resolve-2";
 import { GEOMETRY_PART_SKIN_1_FEATURE, GEOMETRY_PART_SKIN_2_FEATURE } from "./part-model/schema-2";
 import { posePreparedPartModel3, preparePartModel3, resolvePartModel3 } from "./part-model/resolve-3";
@@ -657,12 +657,22 @@ export const partTypeDefinitionSchema = z.object({
 });
 export type PartTypeDefinition = z.infer<typeof partTypeDefinitionSchema>;
 
-/** For reading a stored definition (a firm part, a model's pinned type): the writer schema with any registry-shaped category kept (`readPartCategory`), and any mounting (`knownHostingMode`). */
+/** For stored library definitions: accept any registry-shaped category (`readPartCategory`) and any mounting (`knownHostingMode`). Read accumulated model types with `mergedPartTypeDefinitionSchema` instead. */
 export const storedPartTypeDefinitionSchema = partTypeDefinitionSchema.extend({
   hosting: z.string().optional(),
   category: z.custom<string>(isRegistryIdShape, { message: "a part category is a lower-case registry id (generic, plumbing_fixture, struct.connection_plate, …)" }),
 });
 export type StoredPartTypeDefinition = z.infer<typeof storedPartTypeDefinitionSchema>;
+
+/**
+ * For reading a definition a model already holds: the stored schema without the limit on how many parameters one save
+ * sends. Edits add to both lists without that limit: `save_part_types` keeps earlier instance parameters
+ * (`preserveInstanceParams`), and `set_parameters` adds type parameters. Everything else is checked as it is for a save.
+ */
+export const mergedPartTypeDefinitionSchema = storedPartTypeDefinitionSchema.extend({
+  typeParams: z.array(paramDefSchema),
+  instanceParams: z.array(paramDefSchema),
+});
 
 /** For listing a library's parts: the writer schema, except that a part whose mounting a newer version wrote is still read, with that mounting as saved. Ask `knownHostingMode` or `partHosting` what it means. */
 export const readablePartTypeDefinitionSchema = partTypeDefinitionSchema.extend({
@@ -1749,18 +1759,7 @@ function modelBoxes(def: PartTypeDefinition, model: NonNullable<PartTypeDefiniti
   const key = JSON.stringify([own, fileShapeKeys(held.files, "fine")]);
   const hit = held.boxes.get(key);
   if (hit) return hit;
-  const { forId } = featureMaterials(model);
-  const supports = supportFeatures(model);
-  const boxes = resolvePartModel(model, (d) => resolveDim(def, values, d)).featureBounds.map((b): ResolvedPrimitive => {
-    const material = forId(b.id);
-    return {
-      kind: "box",
-      center: [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, (b.min[2] + b.max[2]) / 2],
-      size: [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]],
-      ...(material ? { material } : {}),
-      ...(supports.has(b.id) ? { support: true as const } : {}),
-    };
-  });
+  const boxes = featureBoxes(model, resolvePartModel(model, (d) => resolveDim(def, values, d)));
   if (held.boxes.size >= BOXES_KEPT_PER_TYPE) held.boxes.clear();
   held.boxes.set(key, boxes);
   return boxes;
