@@ -235,6 +235,8 @@ export interface ViewerStats {
 }
 
 export interface ViewerOptions {
+  /** A read-only walk can be offline, with no shared presence to set the guest role. */
+  readonly guest?: boolean;
   /** URL of the Fragments worker (bundled with the app; never fetched from a CDN). */
   readonly workerUrl: string;
   /** Trusted decoder base URLs for compressed GLB assets, including site scatter. */
@@ -619,7 +621,7 @@ export class ModelViewer3D {
       return el?.kind === "wall" ? el : null;
     },
     units: () => unitSystemOf(this.lastAuthored?.view),
-    guest: () => this.walksAsGuest,
+    guest: () => this.options.guest || this.walksAsGuest,
     touched: (touch) => {
       // An edit landed or they let go: the ghost is worked out from the wall as it is now.
       const wall = touch && touch.wallId === this.wallGhost?.wall.id ? this.wristHost.wall(touch.wallId) : null;
@@ -5490,7 +5492,7 @@ export class ModelViewer3D {
       light: (atmosphere) => this.setWalkLook(atmosphere),
       steady: (on) => this.setSteadyLight(on),
       others: () => (id === undefined ? [] : this.together?.others() ?? []),
-      guest: (connection) => (connection === "" ? this.walksAsGuest : this.together?.isGuest(connection) ?? false),
+      guest: (connection) => (connection === "" ? this.options.guest || this.walksAsGuest : this.together?.isGuest(connection) ?? false),
       tell: (said, runs) => { if (id !== undefined) this.together?.say({ id, said, ...(runs ? { runs } : {}) }); },
     }, game, report);
     this.gameRun = run;
