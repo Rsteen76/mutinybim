@@ -48,7 +48,7 @@ import { approveAuthorize, checkAuthorize, errorRedirect, verifyAccessToken, typ
 import { createAssistantTools, type AttachModel, type ModelEndpoint } from "./assistant-tools";
 import { localScriptHost, meetingRelayAnswer, type OAuthProviderConfig, type WebConfig } from "./config";
 import { DEFAULT_RUNNER_DIR, localScripts, ScriptSandbox, scriptMachineIssue, scriptMachineScripts, scriptsOff, sealedScripts, type HostedScripts } from "./script-sandbox";
-import { isColorScheme, isMainReviewMarker, openDb, type Db, type ModelAccess, type ModelRow, type ShareRole, type UserRow } from "./db";
+import { isColorScheme, isMainReviewMarker, openDb, type Db, type ModelAccess, type ModelRow, type UserRow } from "./db";
 import { withoutInternalNotesOnWire } from "./internal-note-wire";
 import { NotePublication } from "./note-publication";
 import { openSupabaseStore } from "./db-supabase";
@@ -2284,8 +2284,10 @@ function buildApp(config: WebConfig, options: AppOptions<WebModels>, db: Db, sto
         }
         const form = await readForm(req);
         const email = normalizeInviteEmail(form.get("email") ?? "");
-        const role: ShareRole = form.get("role") === "view" ? "view" : "edit";
+        const roles = form.getAll("role");
+        const role = roles[0];
         const fail = async (status: number, text: string) => html(res, status, await renderShare({ email, flash: { kind: "error", text } }));
+        if (roles.length !== 1 || (role !== "view" && role !== "edit")) return fail(400, "Choose View only or Edit.");
         if (access === "view" && role !== "view") return fail(403, "You can only invite people to view this model.");
         if (email.length > 254 || !EMAIL_SHAPE.test(email)) return fail(400, "Enter one email address, like colleague@example.com.");
         if (email === normalizeInviteEmail(user.email)) return fail(400, "You already have access to this model.");

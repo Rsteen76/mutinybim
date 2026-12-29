@@ -46,7 +46,7 @@ function recordingMailer(): Mailer & { readonly sent: Mail[] } {
   return { sent, async send(mail) { sent.push(mail); } };
 }
 
-function post(pathname: string, form: Record<string, string>, cookie = ""): Promise<Response> {
+function post(pathname: string, form: Record<string, string> | URLSearchParams, cookie = ""): Promise<Response> {
   return fetch(`${base}${pathname}`, { method: "POST", redirect: "manual", headers: { origin: base, cookie, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(form).toString() });
 }
 
@@ -143,6 +143,13 @@ describe("invitations from shared models", () => {
       expect((await post(share, { email, role: "edit" }, member)).status).toBe(403);
       expect(await db.invitations.inbox(email)).toEqual([]);
     }
+    // A missing, unrecognized or repeated field must never turn into an edit invitation.
+    for (const roles of [[], ["owner"], ["edit", "view"]]) {
+      const invalid = new URLSearchParams({ email });
+      for (const value of roles) invalid.append("role", value);
+      expect((await post(share, invalid, member)).status).toBe(400);
+    }
+    expect(await db.invitations.inbox(email)).toEqual([]);
     const token = linkToken(await (await post(share, { email, role }, member)).text());
     const [card] = await db.invitations.inbox(email);
     expect(card).toMatchObject({ role, invited_by: memberId, inviter_name: "Bea" });
@@ -153,8 +160,18 @@ describe("invitations from shared models", () => {
     expect((await post(cancel, {}, owner)).status).toBe(200);
     expect(await db.invitations.inbox(email)).toEqual([]);
     await shareByInvitation(base, dataDir, { owner: member, recipient, modelId: id, email, role });
-    expect(await db.accessTo(await idOf(email), id)).toMatchObject({ access: role });
+    const recipientId = await idOf(email);
+    expect(await db.accessTo(recipientId, id)).toMatchObject({ access: role });
     expect((await post(`${share}/${memberId}/delete`, {}, member)).status).toBe(403);
+
+    // Accepting another invitation from the collaborator cannot undo the owner's role change.
+    const before = (await db.sharesOf(id)).find(s => s.user_id === recipientId)!;
+    const changed = role === "view" ? "edit" : "view";
+    expect(await db.changeShareRole(id, recipientId, ownerId, before.grant_id, changed)).toBe(true);
+    await shareByInvitation(base, dataDir, { owner: member, recipient, modelId: id, email, role });
+    expect((await db.sharesOf(id)).find(s => s.user_id === recipientId)).toEqual({ ...before, role: changed });
+    await db.unshare(id, memberId, ownerId);
+    expect(await db.accessTo(recipientId, id)).toMatchObject({ access: changed });
   });
 
   test("a revoked inviter's link, inbox card and pending acceptance stop working", async () => {
@@ -859,6 +876,11 @@ describe("organization membership and model access", () => {
     expect(await db.accessTo(camId, id)).toBeNull();
     expect((await db.organizations.read(beaId, undefined, true)).pending).toEqual([]);
     expect((await org(bea, { action: "invite", team, emails: "new@example.test" })).status).toBe(409);
+    // Organization membership management and personal model invitations have different authority.
+    const personal = { email: "cam@example.test", role: "edit" };
+    expect((await post(`/models/${id}/share`, personal, bea)).status).toBe(200);
+    const [pending] = await db.invitations.inbox(personal.email);
+    expect(pending).toMatchObject({ model_id: id, invited_by: beaId, role: "edit" });
     const privateId = await makeModel(bea, "Personal");
     expect(await db.accessTo(ownerId, privateId)).toBeNull();
     const route = `/models/${privateId}/organizations`;
@@ -878,6 +900,9 @@ describe("organization membership and model access", () => {
     expect((await org(owner, { ...fields, action: "remove" })).status).toBe(303);
     expect((await roster()).pending.map((p) => p.email)).toEqual(["cam@example.test"]);
     expect(await db.accessTo(beaId, id)).toMatchObject({ access: "view" });
+    expect(await db.invitations.inbox(personal.email)).toEqual([]);
+    expect(await db.invitations.respond(pending!.id, camId, "accept")).toBe("unavailable");
+    expect((await post(`/models/${id}/share`, personal, bea)).status).toBe(403);
     expect(await db.accessTo(beaId, privateId)).toMatchObject({ access: "owner" });
     expect((await post(route, { team, grant: "remove", previous: "view" }, bea)).status).toBe(303);
     expect(await db.accessTo(ownerId, privateId)).toBeNull();

@@ -547,9 +547,10 @@ inviter's access leaves those shares in place. Only the link's digest is stored.
   no invitation.
 
 When a personal share changes, the app rechecks that person's open editors and
-disconnects any whose role changed. Only the model owner changes existing roles,
-removes access, shares with organizations, renames or deletes the model. Invitations apply to native hosted models only; a linked host's
-models keep that host's own sharing.
+disconnects any whose role changed. Only the model owner can change or
+remove a personal share, start sharing the model with an organization,
+rename the model or delete it. Invitations apply to native hosted models
+only. A linked host's models keep that host's own sharing.
 
 For hosted models, the model owner is the model manager. Only the owner
 can change the firm and project check rules stored in that model. Shared

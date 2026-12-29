@@ -855,7 +855,7 @@ export interface ShareOptions {
 export function sharePage(config: WebConfig, user: UserRow, model: ModelRow, shares: readonly ShareRow[], options: ShareOptions = {}): string {
   const owner = user.id === model.owner_id;
   const canInviteEditors = owner || options.access === "edit";
-  const intro = owner ? "Share with an organization or invite people by email." : "Invite people by email. Only the owner can manage existing access.";
+  const intro = owner ? "Share with an organization or invite people by email." : "Invite people by email. Only the owner can change or remove personal shares.";
   const invitations = options.invitations ?? [];
   const now = new Date().toISOString();
   return page(
