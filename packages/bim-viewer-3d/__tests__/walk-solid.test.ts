@@ -197,3 +197,29 @@ test("the software renderer starts a Draft walk at 256 by 144 and restores the v
   viewer.setGameWalk(false);
   expect(ratio).toBe(1);
 });
+
+test("built-in realistic Draft draws get the same distance pass while other backends own their entire frame", () => {
+  const { viewer, walk } = opened(view({}));
+  viewer.setRenderQuality("draft");
+  walk();
+  const entries = viewer["nativeEntries"];
+  const before = viewer["activeBackend"];
+  const previousId = viewer["activeBackendId"];
+  const render = jest.fn(() => true);
+  const camera = viewer["perspective"];
+  const frame = { quality: "draft" } as NonNullable<Parameters<ModelViewer3D["renderScene"]>[1]>;
+  Object.assign(viewer, {
+    visualStyle: "realistic", activeBackend: { render }, activeBackendId: "custom",
+    nativeEntries: Array.from({ length: 101 }, () => entries[0]),
+  });
+  try {
+    viewer["renderScene"](camera, frame);
+    expect(viewer["walkDistance"]).toBeUndefined();
+    Object.assign(viewer, { activeBackendId: "viewer.realistic" });
+    viewer["renderScene"](camera, frame);
+    expect(viewer["walkDistance"]).toBeDefined();
+    expect(render).toHaveBeenCalledTimes(2);
+  } finally {
+    Object.assign(viewer, { visualStyle: "shaded", nativeEntries: entries, activeBackend: before, activeBackendId: previousId });
+  }
+});
