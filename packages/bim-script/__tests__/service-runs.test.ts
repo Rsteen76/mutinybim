@@ -1,10 +1,10 @@
 /** @jest-environment node */
-import { asElementId } from "@permitzip/bim-kernel";
+import { asElementId, ELEMENTS_CORE_FEATURE } from "@permitzip/bim-kernel";
 import { installFirstPartyAddOns } from "@permitzip/bim-first-party";
 import { createShowcaseDemoModel } from "@permitzip/bim-first-party/seed";
 import feederSchedule from "../examples/feeder-schedule";
 import { referenceDistribution } from "../../bim-kernel/__tests__/fixtures/electrical-building";
-import { defineScript, routes, runScript, sliceModel, type ScriptDefinition } from "../src";
+import { defineScript, electrical, routes, runScript, sliceModel, type ScriptDefinition } from "../src";
 
 installFirstPartyAddOns();
 
@@ -17,8 +17,8 @@ function site(withTurn = false) {
     elevationMm: 2500, points: [{ x: 0, y }, { x: 5000, y }, ...(withTurn ? [{ x: 5000, y: y + 2500 }] : [])],
   });
   b.ok({ type: "edit_service_link", linkId: "f-h1", realizedBy: ["span-s1"] });
-  return (def: ScriptDefinition) => runScript(def, {
-    slice: sliceModel(b.head, def.manifest.reads), values: {}, scriptHash: "sha256:service-runs",
+  return (def: ScriptDefinition, features: readonly string[] = []) => runScript(def, {
+    slice: sliceModel(b.head, def.manifest.reads, [], features), values: {}, scriptHash: "sha256:service-runs",
   });
 }
 
@@ -117,4 +117,22 @@ test("service designs respect the active adapter, replacement and script read sc
   });
   expect(out).toMatchObject({ steps: 0, report: [{ label: "Design", value: { mode: "backup" } }] });
   expect(routes.catalogKey("  feeder   A ")).toBe("FEEDER A");
+});
+
+test("raceway declarations respect read scope and refuse a PVC schedule on EMT", async () => {
+  const run = site();
+  const script = defineScript({
+    kind: "layout", reads: { ids: ["span-s1"] }, parameters: {},
+    run(ctx) {
+      expect(() => electrical.setRacewayInstallation(ctx, "other-s1", { grade: "below" })).toThrow(/reads/);
+      expect(() => electrical.setRacewayInstallation(ctx, "span-s1", { pvcSchedule: "80" })).toThrow(/Only PVC/);
+      electrical.setRacewayInstallation(ctx, "span-s1", { grade: "above" });
+      expect(ctx.model.get("span-s1")).toMatchObject({ values: { "electrical.raceway_grade": "above" } });
+      electrical.setRacewayInstallation(ctx, "span-s1", { grade: null });
+      expect(ctx.model.get("span-s1")).not.toMatchObject({ values: { "electrical.raceway_grade": "above" } });
+    },
+  });
+  await expect(run(script)).rejects.toThrow(/older version/);
+  const result = await run(script, [ELEMENTS_CORE_FEATURE]);
+  expect(result).toMatchObject({ kind: "edits", steps: 2 });
 });

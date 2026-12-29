@@ -847,6 +847,7 @@ electrical.setBranchWireSettings :: setBranchWireSettings(ctx: ScriptContext, se
 electrical.setDemandProfile :: setDemandProfile(ctx: ScriptContext, node: string | PlacedPart, spec: NodeDemandProfileSpec): void
 electrical.setDisconnectRequirement :: setDisconnectRequirement(ctx: ScriptContext, equipmentRef: PlacedPart | string, required: boolean, reason?: string): { equipmentId: string; disconnectRequired: boolean }
 electrical.setLuminaireIes :: setLuminaireIes(ctx: ScriptContext, target: string | PlacedPart | readonly (string | PlacedPart)[], spec: LuminaireIesSpec): void
+electrical.setRacewayInstallation :: setRacewayInstallation(ctx: ScriptContext, segmentId: string, spec: RacewayInstallation): void
 electrical.setStandbyRole :: setStandbyRole(ctx: ScriptContext, equipment: string | PlacedPart, role: "auto" | "none" | "ups" | "inverter"): void
 electrical.supplyFromHost :: supplyFromHost(ctx: ScriptContext, parts: string | PlacedPart | readonly (string | PlacedPart)[], on?: boolean): readonly string[]
 electrical.wirewayFill :: wirewayFill(ctx: ScriptContext, spec: WirewayFillSpec): RunResult

@@ -12322,6 +12322,12 @@ export interface BranchWireReview {
   readonly issues: readonly string[];
 }
 
+/** Segment-wide declarations. Omit a field to keep it, pass null to clear it. */
+export interface RacewayInstallation {
+  readonly grade?: "above" | "below" | null;
+  readonly pvcSchedule?: "40" | "80" | null;
+}
+
 /** Breaker minimum, table ground and the complete manual conductors for electrical.setBranchWire. */
 export interface BranchWireResult {
   readonly edition: string;
