@@ -98,6 +98,9 @@
     "open-run-end",
     "outside-building"
   ],
+  "packages/bim-lint/__tests__/cast-in-274.test.ts": [
+    "cast-in-host"
+  ],
   "packages/bim-lint/__tests__/ceiling-crossings.test.ts": [
     "ceiling-no-opening",
     "ceiling-riser-opening"
@@ -293,6 +296,9 @@
   ],
   "packages/bim-pack-civil/__tests__/wall-terrain-checks.test.ts": [
     "civil.terrain_wall_grade"
+  ],
+  "packages/bim-pack-electrical/__tests__/branch-wire-settings.test.ts": [
+    "branch-wire-review"
   ],
   "packages/bim-pack-electrical/__tests__/demand-profiles.test.ts": [
     "electrical.demand_area_review",

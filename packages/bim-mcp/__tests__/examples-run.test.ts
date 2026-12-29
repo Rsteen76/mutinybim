@@ -356,6 +356,22 @@ describe("examples: every showcase script runs through the core tools", () => {
     expect(report["Cover and bill disagree"]).toEqual(["Line 2: cover says ahu-standard, bill says ahu-compact"]);
   }, 120_000);
 
+  // #2346: two revisions of one submittal, line by line, with document dates at the review date.
+  it("submittal-revisions compares two revisions line by line and reads document dates at the review date", async () => {
+    const result = await run("submittal-revisions");
+    expect(ofKind(result.model, "submittal")).toHaveLength(2);
+    const report = Object.fromEntries((result.report ?? []).map((r) => [r.label, r.value]));
+    expect(report.Revisions).toEqual({ previous: "0", current: "1", link: "supersedes" });
+    expect(report.Changes).toMatchObject({ added: 0, removed: 1, changed: 1, unchanged: 1, improves: 2, worsens: 0, documentsNotValid: 1 });
+    expect((report.Lines as { line: string; change: string; effect: string }[]).map((l) => [l.line, l.change, l.effect])).toEqual([
+      ["1", "unchanged", "neutral"], ["2", "changed", "improves"], ["3", "removed", "improves"],
+    ]);
+    expect(report["Documents on the review date"]).toEqual([
+      { id: "datasheet", change: "changed", previous: "expired", current: "valid" },
+      { id: "certificate", change: "added", previous: null, current: "not_yet_valid" },
+    ]);
+  }, 120_000);
+
   // #2326: the preview's after is what routes.slope with the same options writes; the drainage end holds.
   it("pipe-grade-chain previews the inverts, then the grade it applies matches the preview", async () => {
     const result = await run("pipe-grade-chain");
@@ -606,6 +622,13 @@ describe("examples: every showcase script runs through the core tools", () => {
     expect(run.model.elements["sample-growing-hall-envelope-hall-floor"]).toMatchObject({ kind: "slab", thickness: 150 });
     expect(run.model.elements["sample-growing-hall-envelope-hall-cover"]).toMatchObject({ kind: "architecture.roof",
       values: expect.objectContaining({ "architecture.roof_form": "shed", "architecture.slope_direction_deg": 0 }) });
+    // The depot's gable is two declared shed planes, rising toward the ridge on D-Y2 from opposite eaves.
+    const depotRoof = "sample-transfer-depot-envelope-depot-roof";
+    expect(run.model.elements[depotRoof]).toBeUndefined();
+    expect(run.model.elements[`${depotRoof}-plane-south`]).toMatchObject({ kind: "architecture.roof",
+      values: expect.objectContaining({ "architecture.roof_form": "shed", "architecture.slope_rise": 0.35, "architecture.slope_direction_deg": 90 }) });
+    expect(run.model.elements[`${depotRoof}-plane-north`]).toMatchObject({ kind: "architecture.roof",
+      values: expect.objectContaining({ "architecture.roof_form": "shed", "architecture.slope_rise": 0.3, "architecture.slope_direction_deg": 270 }) });
   }, 120_000);
 
   it("standby-sources declares a generic inverter without inventing any connected load", async () => {
@@ -2877,6 +2900,24 @@ export default defineScript({
       ],
       arithmetic: { status: "findings", budget: "clean",
         estimate: { amount_mismatch: 1, unit_missing: 0, negative_not_deduction: 1, possible_subtotal: 1, subtotal_mismatch: 2 } },
+    } }]);
+  }, 120_000);
+
+  it("change-order-quote-check checks a quote's arithmetic beside the owner's own pricing of the same lines without applying anything", async () => {
+    const result = await run("change-order-quote-check");
+    expect(result.steps).toBe(0);
+    expect(result.model.revision).toBe(0);
+    expect(result.model.elements).toEqual({});
+    expect(result.report).toEqual([{ label: "Change order quote, checked", value: {
+      lines: [
+        { line: "23 HVAC / chw-piping", status: "missing_budget", findings: [] },
+        { line: "23 HVAC / crah-units", status: "match", findings: [] },
+        { line: "26 Electrical / busway", status: "material_difference", findings: ["amount_mismatch"] },
+        { line: "26 Electrical / cable-tray-credit", status: "match", findings: ["negative_not_deduction"] },
+      ],
+      ownerArithmetic: "clean",
+      ownerNotPriced: ["+140 ft of 23 21 13 (CHW header piping) (no_rate)"],
+      quoteArithmetic: { amount_mismatch: 1, unit_missing: 0, negative_not_deduction: 1, possible_subtotal: 0, subtotal_mismatch: 0 },
     } }]);
   }, 120_000);
 
@@ -5436,5 +5477,18 @@ export default defineScript({ kind: "layout", reads: { all: true }, parameters: 
     expect(footerNotes).toEqual(expected);
     expect(report?.find((r) => r.label === "Footer notes")?.value).toEqual(expected);
     expect(label).toBe("Condensate Stack Schedule footer notes updated (2 notes)");
+  }, 120_000);
+
+  it("cast-in-cage: a cage that names its pier stops clashing with it, and nothing else does (#274)", async () => {
+    const { model: m, report } = await run("cast-in-cage");
+    const before = report?.find((r) => r.label === "Before")?.value as string[];
+    const after = report?.find((r) => r.label === "After the cages name their piers")?.value as string[];
+    expect(before).toHaveLength(4);
+    expect(before.filter((t) => /CAGE-1/.test(t) && /P-1/.test(t))).toHaveLength(1);
+    // The long cage is now told it sticks out of its pier, and the pipe still hits the first cage and its pier.
+    expect(after).toHaveLength(3);
+    expect(after.filter((t) => /CAGE-2 stands .* out of P-2, the element it is cast into/.test(t))).toHaveLength(1);
+    expect(after.some((t) => /CAGE-1/.test(t) && /P-1\b/.test(t) && !/pipe/i.test(t))).toBe(false);
+    expect(Object.values(m.elements).filter((p) => p.kind === "part" && p.castInId !== undefined)).toHaveLength(2);
   }, 120_000);
 });

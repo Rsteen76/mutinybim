@@ -133,6 +133,7 @@ Built in.
 | `wall-top-structure-gap` | warning | 1 | `default`, `coordination`, `issue`, `constructability` | [`min_gap_in`](#wall-top-structure-gap), [`max_gap_in`](#wall-top-structure-gap) | A wall top stops short of the slab or flat roof over it |
 | `wall-end-junction` | warning | 1 | `default`, `coordination`, `issue` | none | A wall end no longer joins its intended wall |
 | `wall-recess-fit` | warning | 1 | `default`, `coordination`, `issue` | none | A wall recess that isn't cut, is cut off, or is in the way of an opening, a wall or another recess |
+| `cast-in-host` | error | 1 | `default`, `coordination`, `issue` | none | A part cast into another element (reinforcing in its pier) stands out of it by more than the tolerance |
 | `ceiling-through-roof` | error | 2 | `default`, `coordination`, `issue`, `constructability` | none | A ceiling comes out through a roof, or lies above it |
 | `ceiling-no-opening` | warning | 2 | `default`, `coordination`, `issue` | [`cover_up_to_in`](#ceiling-no-opening) | A part passes through a ceiling with no opening that fits it |
 | `ceiling-riser-opening` | info | 2 | `default`, `coordination`, `issue` | [`cover_up_to_in`](#ceiling-riser-opening) | A pipe or duct riser passes through a ceiling with no opening that fits it |
@@ -187,6 +188,7 @@ From an add-on.
 | `conduit-ampacity-adjustment` | warning | 1 | `default`, `issue` | none | Assigned conduit needs conductor adjustment or neutral review |
 | `load-voltage-mismatch` | warning | 1 | `default`, `issue` | none | A power load whose panel can't serve its voltage or poles |
 | `feeder-raceway` | warning | 1 | `default`, `issue` | [`minimumTradeSizeIn`](#feeder-raceway) | Feeder raceway missing, inconsistent with the schedule or unverified |
+| `branch-wire-review` | warning | 1 | `default`, `issue` | none | Branch conductors differ from project defaults or exceed the voltage drop target |
 | `fire-alarm-connectivity` | warning | 1 | `default`, `issue` | none | A fire-alarm device with no circuit, an empty or broken circuit, a missing panel or type, or a device on a circuit type it does not accept. Model integrity only: no spacing, capacity or code check |
 | `photometrics-normal-illuminance` | warning | 2 | `default`, `issue` | none | Space normal illuminance or LPD fails IES / ASHRAE 90.1 target |
 | `photometrics-egress-compliance` | error | 2 | `default`, `issue` | none | Egress path fails NFPA 101 §7.9.2.1 / IBC §1008.3.5 emergency lighting criteria |
