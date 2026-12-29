@@ -1,5 +1,6 @@
 /** The page a guest link opens: who you are, then the walk everyone else is in. It knows nothing about walking. */
-import { StrictMode, useCallback, useState, type FormEvent, type ReactNode } from 'react'
+import { modelEnvelopeSchema, PLAY_MODEL_ID } from '@permitzip/bim-kernel'
+import { StrictMode, useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ArrowRight } from 'lucide-react'
 import { Toaster } from 'sonner'
@@ -47,6 +48,55 @@ function admitted(session: string) {
     },
     relay: (signal: AbortSignal) => readAnswer(post('ice', { session }, signal), relayAnswer, 'set up voice'),
   }
+}
+
+const release = z.looseObject({ title: z.string(), company: z.string(), drawings: z.boolean() })
+const frozen = z.looseObject({ model: modelEnvelopeSchema, startViewId: z.string().nullable() })
+type FrozenLine = {
+  frozen: z.infer<typeof frozen>
+  url: string
+  protocols: string[]
+  closedCode: number
+  meshFile: (digest: string, signal: AbortSignal) => Promise<Response>
+}
+
+function Showcase() {
+  const info = release.parse(page)
+  const [line, setLine] = useState<FrozenLine | null>(null)
+  const [problem, setProblem] = useState('')
+  const base = location.pathname
+  useEffect(() => {
+    const controller = new AbortController()
+    const credentials = base.startsWith('/showcase-preview/') ? 'same-origin' : 'omit'
+    const get = (path: string, signal: AbortSignal) =>
+      fetch(base + path, { signal, credentials, cache: 'no-store' })
+    void readAnswer(get('/walk', controller.signal), frozen, 'open this walkthrough').then((snapshot) => {
+      if (controller.signal.aborted) return
+      if (snapshot.model.modelId !== PLAY_MODEL_ID) throw new Error('Invalid walk')
+      setLine({
+        frozen: snapshot, url: '', protocols: [], closedCode: GUEST_CLOSED,
+        meshFile: (digest, signal) => get('/shape?digest=' + encodeURIComponent(digest), signal),
+      })
+    }).catch(() => {
+      if (!controller.signal.aborted) setProblem('This walkthrough is unavailable. Check the link or reload to try again.')
+    })
+    return () => controller.abort()
+  }, [base])
+  return <>
+    <header className="flex items-center gap-3 border-b border-(--mutiny-border) px-3 py-2 text-sm">
+      <a href="/" target="_blank" rel="noreferrer" title="Try Mutiny BIM" aria-label="Try Mutiny BIM">
+        <img src="/assets/bim-ui/mutiny-icon.svg" alt="" className="size-6 opacity-75 hover:opacity-100" />
+      </a>
+      <div className="min-w-0 flex-1 truncate"><strong>{info.title}</strong>{info.company && ' · ' + info.company}</div>
+      {info.drawings && <Button asChild variant="outline" size="sm"><a href={base + '/drawings'} target="_blank" rel="noreferrer">Drawings ↗</a></Button>}
+      <Button variant="ghost" size="sm" onClick={() => {
+        if (document.fullscreenElement) void document.exitFullscreen()
+        else void document.documentElement.requestFullscreen?.()
+      }}>Full screen</Button>
+    </header>
+    {problem ? <p className="m-auto p-6" role="alert">{problem}</p> :
+      line ? <GuestWalk line={line} onOut={setProblem} /> : <p role="status" className="m-auto">Opening walk…</p>}
+  </>
 }
 
 function GuestPage() {
@@ -105,7 +155,7 @@ if (mount) createRoot(mount).render(
   <StrictMode>
     <MutinyThemeProvider presentation="standalone" initialStudioPreset="mutiny" hostVars={mutinyToShadcnVars} initialColorScheme="system" applyToDocument
       className="flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-(--mutiny-surface) text-(--mutiny-text)">
-      <TooltipProvider><Overlays><GuestPage /></Overlays></TooltipProvider>
+      <TooltipProvider><Overlays>{location.pathname === '/walk' ? <GuestPage /> : <Showcase />}</Overlays></TooltipProvider>
       <Toaster />
     </MutinyThemeProvider>
   </StrictMode>,

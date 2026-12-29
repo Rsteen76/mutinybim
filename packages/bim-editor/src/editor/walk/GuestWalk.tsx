@@ -47,15 +47,15 @@ function Inside({ session, relay, voiceWorker }: Pick<Props, 'relay' | 'voiceWor
     session: session.walks, branch: null, online, denied: false,
     ...(relay ? { relay, relayInside: true } : {}),
     ...(voiceWorker ? { voiceWorker } : {}),
-    joinOnly: true, joinOnOpen: true, onJoined: nothing,
+    joinOnly: true, joinOnOpen: !session.frozen, onJoined: nothing,
   })
   useModelLamps(viewer, model)
   // On their feet even when no meeting is on.
   useEffect(() => { if (ready) viewer?.enterWalk() }, [ready, viewer])
   return (
     <>
-      {ready && model && <WalkShell walk={walk} shown units={unitSystemOf(model)} alone />}
-      <Status state={state} />
+      {ready && model && <WalkShell walk={walk} shown units={unitSystemOf(model)} alone solo={session.frozen} />}
+      {(!session.frozen || !ready || state.problem) && <Status state={state} />}
     </>
   )
 }

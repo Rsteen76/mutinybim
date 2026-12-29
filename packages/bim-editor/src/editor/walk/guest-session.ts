@@ -34,6 +34,8 @@ export interface GuestState {
 }
 
 export interface GuestLine {
+  /** A release has no line back to the meeting or the live model. */
+  readonly frozen?: { readonly model: ModelState; readonly startViewId: string | null }
   readonly url: string
   /** The line's fixed name and this guest's session, offered as WebSocket protocols so neither is ever in an address. */
   readonly protocols: readonly string[]
@@ -102,8 +104,16 @@ export class GuestSession {
       onOut: (why) => this.finish(why),
     })
     void this.start()
-    this.connect()
+    if (line.frozen) {
+      const { model, startViewId } = line.frozen
+      const start = startViewId === null ? undefined : model.elements[startViewId]
+      const view = start?.kind === 'view' ? start : null
+      this.change({ model, view, views: elementsOfKind(model.elements, 'view'), arrived: 1 })
+      this.shapes?.building(model)
+    } else this.connect()
   }
+
+  get frozen(): boolean { return !!this.line.frozen }
 
   readonly subscribe = (listen: () => void): (() => void) => {
     this.listeners.add(listen)
