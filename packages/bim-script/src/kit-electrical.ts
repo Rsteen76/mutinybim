@@ -556,6 +556,7 @@ export type ConduitReview = {
   readonly adjustment: { readonly status: "unverified"; readonly reason: string };
 } | {
   readonly status: "within_limit" | "over_limit";
+  readonly conduitType: "emt" | "fmc";
   /** Links using a complete feeder type set with explicit neutralCount: 0. */
   readonly phaseOnlyLinkIds: readonly string[];
   readonly conductors: number;
