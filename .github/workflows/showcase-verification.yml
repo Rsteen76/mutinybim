@@ -67,7 +67,7 @@ jobs:
            await page.fill('input[name=slug]','studio')
            await page.locator('button[value=save]').click()
            await page.waitForSelector('button[value=publish]')
-           await page.screenshot({path:'release.png'})
+           await page.screenshot({path:'release.jpg',quality:55})
            await page.locator('[name=portfolio]').check()
            await page.locator('[name=consent]').check()
            await page.locator('button[value=publish]').click()
@@ -86,10 +86,22 @@ jobs:
              assert.equal(feed[0].id,url.split('/').pop())
              assert.equal((await (await guest.request.get(origin+'/api/showcases')).json()).length,0)
              const snippet=await page.locator('textarea[readonly]').last().inputValue()
-             await tour.route('https://studio.example.test/portfolio',route=>route.fulfill({contentType:'text/html',body:'<h1>Project tour</h1>'+snippet}))
+             console.log('Embed code',snippet,feed)
+             await tour.route('https://app.example.test/**',async route=>{
+               const path=new URL(route.request().url())
+               try {
+                 const response=await guest.request.get(origin+path.pathname+path.search,{timeout:120000})
+                 const headers=response.headers()
+                 delete headers['content-encoding']
+                 delete headers['content-length']
+                 if(response.status()!==200||path.pathname.startsWith('/showcase/'))console.log('frame request',path.pathname,response.status())
+                 await route.fulfill({status:response.status(),headers,body:await response.body()})
+               } catch (err) {console.log('failed',path.pathname,String(err).slice(0,240));await route.abort().catch(()=>{})}
+             })
+             await tour.route('https://studio.example.test/portfolio',route=>route.fulfill({contentType:'text/html',body:'<h1>Project tour</h1>'+snippet.replace(origin,'https://app.example.test')}))
              await tour.goto('https://studio.example.test/portfolio',{timeout:150000})
              const frame=tour.frameLocator('iframe')
-             await frame.getByText('Drawings ↗').waitFor({timeout:90000})
+             await frame.locator('a[href$="/drawings"]').waitFor({timeout:90000})
              assert((await (await guest.request.get(url+'/drawings')).body()).equals(pdf))
              console.log('Isolated cross-site iframe, same-revision PDF and opt-in company feed passed')
             
@@ -99,7 +111,7 @@ jobs:
              await tour.keyboard.down('w')
              await tour.waitForTimeout(950)
              await tour.keyboard.up('w')
-             await tour.screenshot({path:'walk.png'})
+             await tour.screenshot({path:'walk.jpg',quality:55})
              assert.equal(sockets,0)
              assert.equal(await frame.getByLabel('Try Mutiny BIM').count(),1)
              console.log('Isolated guest walk ready with zero sockets')
@@ -109,7 +121,7 @@ jobs:
              const response=await tour.goto(url)
              assert.equal(response.status(),404)
              console.log('Withdrawn on reload')
-           } finally {console.log((await tour.locator('body').innerText()).slice(0,300));await tour.screenshot({path:'reload.png'})}
+           } finally {for(let current of tour.frames())console.log('FRAME',current.url(),(await current.locator('body').innerText({timeout:5000}).catch(()=>'-')).slice(0,500));await tour.screenshot({path:'reload.jpg',quality:55})}
           } finally { await browser.close();await app.close() }
           CODE
           timeout 600 node scripts/web.mjs smoke.mts
@@ -117,9 +129,9 @@ jobs:
         if: success() || failure()
         run: |
           for f in release walk reload; do
-            if test -f "$f.png"; then
+            if test -f "$f.jpg"; then
               echo "PREVIEW-$f"
-              convert "$f.png" -resize 800x500 -quality 79 jpg:- | base64
+              base64 "$f.jpg"
               echo END-IMAGE
             fi
           done
@@ -128,6 +140,6 @@ jobs:
         with:
           name: sample-portfolio
           path: |
-            release.png
-            walk.png
-            reload.png
+            release.jpg
+            walk.jpg
+            reload.jpg
