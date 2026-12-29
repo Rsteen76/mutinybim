@@ -256,10 +256,10 @@ function traceMeshOf(model: ModelState, view: ViewElement | null, shared: boolea
   const normals = f32(vertexCount * 3);
   const indices = shared ? new Uint32Array(new SharedArrayBuffer(scene.triangleCount * 12)) : new Uint32Array(scene.triangleCount * 3);
   // Placed UV offsets may give one material many distinct transforms.
-  const MaterialIndex = scene.materials.length > 65536 ? Uint32Array : Uint16Array;
-  const triMaterials = shared
-    ? new MaterialIndex(new SharedArrayBuffer(Math.max(1, scene.triangleCount) * MaterialIndex.BYTES_PER_ELEMENT))
-    : new MaterialIndex(scene.triangleCount);
+  const slots = Math.max(1, scene.triangleCount);
+  const triMaterials = scene.materials.length > 65536
+    ? (shared ? new Uint32Array(new SharedArrayBuffer(slots * Uint32Array.BYTES_PER_ELEMENT)) : new Uint32Array(scene.triangleCount))
+    : (shared ? new Uint16Array(new SharedArrayBuffer(slots * Uint16Array.BYTES_PER_ELEMENT)) : new Uint16Array(scene.triangleCount));
   const kinds = new Set(scene.nodes.map((node) => node.kind));
   const groundKinds = withModelPacks(model.modelId, () => new Set([...kinds].filter((kind) => kindRowOf(kind)?.surfaceQuery)));
   let v = 0;
