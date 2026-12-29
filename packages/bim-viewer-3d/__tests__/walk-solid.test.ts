@@ -185,7 +185,7 @@ test("changing quality in a walk replaces the ratio restored when leaving", () =
   expect(ratio).toBe(1);
 });
 
-test("the software renderer starts a Draft walk at 320 by 180 and restores the viewport after the walk", () => {
+test("the software renderer starts a Draft walk at 256 by 144 and restores the viewport after the walk", () => {
   const { viewer, walk } = opened(view({}));
   let ratio = 1;
   jest.spyOn(viewer.renderer, "getPixelRatio").mockImplementation(() => ratio);
@@ -193,7 +193,7 @@ test("the software renderer starts a Draft walk at 320 by 180 and restores the v
   Object.assign(viewer, { size: () => ({ width: 1280, height: 720 }) });
   viewer.setRenderQuality("draft");
   walk();
-  expect(ratio).toBe(0.25);
+  expect(ratio).toBe(0.2);
   viewer.setGameWalk(false);
   expect(ratio).toBe(1);
 });

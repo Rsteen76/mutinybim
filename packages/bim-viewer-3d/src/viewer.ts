@@ -748,7 +748,7 @@ export class ModelViewer3D {
   });
   private readonly insideShaders = new ShadersAhead();
   private insideAsked: { readonly looks: readonly InsideLook[]; readonly probes: THREE.Group } | null = null;
-  private readonly walkDetail = new WalkDetail((detail) => this.stepBuilt(detail));
+  private readonly walkDetail: WalkDetail;
   /** The view's own pixel ratio while a walk draws directly into a smaller buffer. */
   private beforeWalkRatio?: number;
   private readonly softwareGpu: boolean;
@@ -1074,6 +1074,7 @@ export class ModelViewer3D {
     }
     const softwareGpu = gpu.isSoftwareGpu;
     this.softwareGpu = softwareGpu;
+    this.walkDetail = new WalkDetail((detail) => this.stepBuilt(detail), softwareGpu);
     this.coarseCorners = roundsCoarsely(gpu.renderer);
     this.deviceBudgets = updateDeviceGpuProfile(gpu);
     if (softwareGpu) {
