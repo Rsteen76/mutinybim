@@ -418,6 +418,10 @@ export interface BoxFillSpec {
   readonly necEdition?: "2020" | "2023";
 }
 
+const RADIANCE_FILE_OPTIONS = knownOptionKeys<RadianceExportFileSpec>({
+  skyModel: true, sunAzimuthDeg: true, sunElevationDeg: true, includeLuminaires: true,
+  gridSpacing: true, workplaneHeight: true, fileName: true, label: true,
+});
 const WIREWAY_OPTIONS = knownOptionKeys<WirewayFillSpec>({
   necEdition: true, enclosure: true, clearHeight: true, clearDepth: true, conductors: true, currentCarrying: true, additionalSpliceArea: true, targetPct: true,
 });
@@ -1064,6 +1068,7 @@ export const electrical = {
    * `luminaires.rad`, `sensors.pts`, `commands.txt`, and `ies/*.ies` ready for `oconv` and `rtrace`.
    */
   exportRadianceFile(ctx: ScriptContext, spec: RadianceExportFileSpec = {}): ScriptExportRequest {
+    assertKnownOptions(spec, RADIANCE_FILE_OPTIONS, "electrical.exportRadianceFile");
     const gridSpacingFt = asFt(spec.gridSpacing);
     const workplaneHeightIn = asIn(spec.workplaneHeight);
     const options: Record<string, unknown> = {

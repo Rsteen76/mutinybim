@@ -200,6 +200,10 @@ export interface CivilGroundcoverSpec {
 }
 
 const SITE_PLACEMENT_KEYS = { level: true, at: true, rotationDeg: true, onSlab: true, mark: true, id: true } as const;
+const LAND_XML_FILE_OPTIONS = knownOptionKeys<CivilExportLandXmlFileSpec>({
+  linearUnit: true, includeSurfaces: true, includeAlignments: true, projectName: true,
+  diameterUnit: true, networkIds: true, fileName: true, label: true,
+});
 const STORM_DEPTH_OPTIONS = knownOptionKeys<NonNullable<CivilDesignStormSpec["depths"]>[number]>({ durationMin: true, depth: true });
 const DESIGN_STORM_OPTIONS = knownOptionKeys<CivilDesignStormSpec>({ durationMin: true, stepMin: true, returnPeriodYr: true, depths: true });
 const SWEPT_PATH_OPTIONS = knownOptionKeys<CivilSweptPathSpec>({
@@ -2366,6 +2370,7 @@ export const civil = {
    * alignments, and civil pipe networks as a file in `exported_files`.
    */
   exportLandXmlFile(ctx: ScriptContext, spec: CivilExportLandXmlFileSpec = {}): ScriptExportRequest {
+    assertKnownOptions(spec, LAND_XML_FILE_OPTIONS, "civil.exportLandXmlFile");
     const options: Record<string, unknown> = {
       ...(spec.linearUnit !== undefined ? { linearUnit: spec.linearUnit } : {}),
       ...(spec.diameterUnit !== undefined ? { diameterUnit: spec.diameterUnit } : {}),
