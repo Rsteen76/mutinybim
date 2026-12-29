@@ -8940,7 +8940,7 @@ export default defineScript({
   {
     name: "rendering.showcaseSnapshot",
     summary: "Prepare the read-only walk for a showcase release from the whole working model. The scene JSON is private. Report only counts and omissions. This never publishes. After saving Main, the owner can add a same-revision PDF and publish or withdraw under Share, Manage releases.",
-    signature: "showcaseSnapshot(ctx: ScriptContext): { revision: number, startViewId: string | null, records: number, shapes: number, omitted: PlayLeftOut, sceneJson: string }",
+    signature: "showcaseSnapshot(ctx: ScriptContext): { revision: number, startViewId: string | null, records: number, shapes: number, omitted: { kinds: Readonly<Record<string, number>>, fileParts: number, pictures: number, sounds: number, lamps: number }, sceneJson: string }",
     example: layout(`    const { revision, records, shapes, startViewId, omitted } = rendering.showcaseSnapshot(ctx);\n    ctx.report("Private walk preview", { revision, records, shapes, startViewId, omitted });`, "{ all: true }"),
     topics: ["showcase", "snapshot", "public walkthrough", "embed", "portfolio", "release", "guest-start", "publish", "drawings"],
   },

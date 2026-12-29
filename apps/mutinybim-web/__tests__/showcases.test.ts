@@ -1,6 +1,9 @@
 /** @jest-environment node */
 // SPDX-License-Identifier: Apache-2.0
-import { mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { asElementId, type Command } from "@permitzip/bim-kernel";
+import { modelFileId } from "../src/model-files";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createApp, type App } from "../src/app";
@@ -58,7 +61,15 @@ test("only explicit releases can be opened and withdrawing retires every old lin
   if (!model) throw new Error("Expected a new model");
   const revision = (await app.models.head(model)).revision;
   const route = "/models/" + model + "/releases";
-  const draft = { action: "save", revision: String(revision), title: "Test tour", organization: "", slug: "", file: "", description: "" };
+  const storageKey = model + "/sets/release.pdf";
+  const fileId = modelFileId(storageKey);
+  const pdf = Buffer.from("%PDF-1.7\n%Private sheet A-101\n%%EOF");
+  const target = path.join(dataDir, "assistant-files", storageKey);
+  await mkdir(path.dirname(target), { recursive: true });
+  await writeFile(target, pdf);
+  expect(await app.db.files.record({ storageKey, modelId: model, createdBy: owner.id, kind: "printed_set", name: "Sheets",
+    contentType: "application/pdf", sizeBytes: pdf.length, sha256: "a".repeat(64), revision, createdAt: new Date().toISOString() })).toBe("saved");
+  const draft = { action: "save", revision: String(revision), title: "Test tour", organization: "", slug: "", file: fileId, description: "" };
   const manage = (fields: Record<string, string>) => form(route, fields, owner.cookie);
   const page = () => fetch(base + route, { headers: { cookie: owner.cookie } }).then(r => r.text());
   const feed = () => fetch(base + "/api/showcases").then(r => r.text());
@@ -76,15 +87,57 @@ test("only explicit releases can be opened and withdrawing retires every old lin
   const link = (await page()).match(/showcase\/([a-f0-9-]+)/)?.[1];
   if (!link) throw new Error("Missing public link");
   expect(await feed()).toBe("[]");
+  const drawings = base + "/showcase/" + link + "/drawings";
+  expect(await (await fetch(drawings)).text()).toBe(pdf.toString());
   const walk = base + "/showcase/" + link + "/walk";
   const body = await (await fetch(walk)).text();
   expect(body).toContain('"modelId":"play"');
   expect(body).not.toContain("Private title");
   expect(body).not.toContain(owner.id);
+  const { main } = await app.models.host(model);
+  const wall: Command = { type: "create_element", elementId: asElementId("later-wall"), kind: "wall", levelId: "level-1",
+    size: { thicknessMm: 200 }, placement: { kind: "line", start: { x: 0, y: 0 }, end: { x: 4000, y: 0 } } };
+  expect((await main.sequencer.submit({ actor: { id: owner.id, name: "Author", kind: "human" },
+    idempotencyKey: "wall", baseRevision: revision, command: wall })).status).toBe("committed");
+  expect(await (await fetch(walk)).text()).toBe(body);
+  expect((await manage({ ...draft, revision: String((await app.models.head(model)).revision) })).status).toBe(409);
   expect((await manage({ action: "withdraw", id, link })).status).toBe(303);
   expect((await fetch(walk)).status).toBe(404);
+  expect((await fetch(drawings)).status).toBe(404);
   expect((await manage({ id, action: "publish", consent: "yes", listed: "yes" })).status).toBe(303);
   expect(await feed()).toContain("Test tour");
   expect((await fetch(walk)).status).toBe(404);
   expect((await manage({ action: "withdraw", id, link })).status).toBe(409);
+}, 60_000);
+
+test("portfolio publication requires a live grant and never opts into the general gallery", async () => {
+  const owner = await signUp("Studio");
+  await app.db.confirmEmail(owner.id, "studio@example.test");
+  const created = await form("/models", { name: "Studio model", start: "blank" }, owner.cookie);
+  const model = created.headers.get("location")?.match(/\/m\/([a-z0-9-]+)/)?.[1];
+  if (!model) throw new Error("Expected a new model");
+  const team = randomUUID();
+  const orgs = app.db.organizations;
+  expect(await orgs.change(owner.id, { action: "create", name: "Studio", team })).toBe(true);
+  const route = "/models/" + model + "/releases";
+  const save = { action: "save", title: "House", description: "Visit the house", organization: team, slug: "house",
+    file: "", revision: String((await app.models.head(model)).revision) };
+  expect((await form(route, save, owner.cookie)).status).toBe(409);
+  expect(await orgs.change(owner.id, { action: "share", model, team, grant: "view", previous: null })).toBe(true);
+  expect((await form(route, save, owner.cookie)).status).toBe(303);
+  const page = await (await fetch(base + route, { headers: { cookie: owner.cookie } })).text();
+  const id = page.match(/showcase-preview\/([a-f0-9-]+)/)?.[1];
+  if (!id) throw new Error("Missing studio preview");
+  expect((await form(route, { id, action: "publish", consent: "yes", portfolio: "yes" }, owner.cookie)).status).toBe(303);
+  const catalog = base + "/api/showcases?organization=" + team;
+  const tours = await (await fetch(catalog + "&slug=house")).text();
+  expect(tours).toContain("Visit the house");
+  expect(await (await fetch(catalog + "&slug=other")).text()).toBe("[]");
+  expect(await (await fetch(base + "/api/showcases")).text()).not.toContain("Visit the house");
+  const link = tours.match(/"id":"([a-f0-9-]+)"/)?.[1];
+  if (!link) throw new Error("Missing studio link");
+  expect((await fetch(base + "/showcase/" + link + "/walk")).status).toBe(200);
+  expect(await orgs.change(owner.id, { action: "share", model, team, grant: null, previous: "view" })).toBe(true);
+  expect(await (await fetch(catalog)).text()).toBe("[]");
+  expect((await fetch(base + "/showcase/" + link + "/walk")).status).toBe(404);
 }, 60_000);

@@ -85,13 +85,7 @@ export class GuestSession {
         this.change({ me, online: true, problem: null })
         this.shapes?.again()
       },
-      onModel: (model, startViewId) => {
-        const start = startViewId === null ? undefined : model.elements[startViewId]
-        const view = start?.kind === 'view' ? start : null
-        this.change({ model, view, views: this.sameViews(elementsOfKind(model.elements, 'view')), arrived: 1, problem: null })
-        this.draw()
-        this.shapes?.building(model)
-      },
+      onModel: (model, startViewId) => this.receiveModel(model, startViewId),
       onPresence: (id, presence, guest) => {
         if (presence) this.walkers.add(id)
         else this.walkers.delete(id)
@@ -104,16 +98,19 @@ export class GuestSession {
       onOut: (why) => this.finish(why),
     })
     void this.start()
-    if (line.frozen) {
-      const { model, startViewId } = line.frozen
-      const start = startViewId === null ? undefined : model.elements[startViewId]
-      const view = start?.kind === 'view' ? start : null
-      this.change({ model, view, views: elementsOfKind(model.elements, 'view'), arrived: 1 })
-      this.shapes?.building(model)
-    } else this.connect()
+    if (line.frozen) this.receiveModel(line.frozen.model, line.frozen.startViewId)
+    else this.connect()
   }
 
   get frozen(): boolean { return !!this.line.frozen }
+
+  private receiveModel(model: ModelState, startViewId: string | null) {
+    const start = startViewId === null ? undefined : model.elements[startViewId]
+    const view = start?.kind === 'view' ? start : null
+    this.change({ model, view, views: this.sameViews(elementsOfKind(model.elements, 'view')), arrived: 1, problem: null })
+    this.draw()
+    this.shapes?.building(model)
+  }
 
   readonly subscribe = (listen: () => void): (() => void) => {
     this.listeners.add(listen)

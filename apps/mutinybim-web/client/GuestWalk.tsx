@@ -1,5 +1,4 @@
 /** The page a guest link opens: who you are, then the walk everyone else is in. It knows nothing about walking. */
-import { modelEnvelopeSchema, PLAY_MODEL_ID } from '@permitzip/bim-kernel'
 import { StrictMode, useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ArrowRight } from 'lucide-react'
@@ -7,7 +6,7 @@ import { Toaster } from 'sonner'
 import { z } from 'zod'
 import { Button, Card, CardDescription, CardTitle, Input, Label, MutinyThemeProvider, Spinner, useMutinyPortalContainer } from '@permitzip/bim-ui'
 import { readAnswer } from '@permitzip/bim-editor/contracts/read-answer'
-import GuestWalk from '@permitzip/bim-editor/editor/walk/GuestWalk'
+import GuestWalk, { frozenWalk } from '@permitzip/bim-editor/editor/walk/GuestWalk'
 import { PortalContainerProvider } from '@permitzip/bim-editor/ui/overlay-boundary'
 import { TooltipProvider } from '@permitzip/bim-editor/ui/tooltip'
 import { meetingVoiceWorker, paintPatternsBesidePage } from '../../../packages/bim-editor/demo/browser-exports'
@@ -51,9 +50,8 @@ function admitted(session: string) {
 }
 
 const release = z.looseObject({ title: z.string(), company: z.string(), drawings: z.boolean() })
-const frozen = z.looseObject({ model: modelEnvelopeSchema, startViewId: z.string().nullable() })
 type FrozenLine = {
-  frozen: z.infer<typeof frozen>
+  frozen: z.infer<typeof frozenWalk>
   url: string
   protocols: string[]
   closedCode: number
@@ -70,9 +68,8 @@ function Showcase() {
     const credentials = base.startsWith('/showcase-preview/') ? 'same-origin' : 'omit'
     const get = (path: string, signal: AbortSignal) =>
       fetch(base + path, { signal, credentials, cache: 'no-store' })
-    void readAnswer(get('/walk', controller.signal), frozen, 'open this walkthrough').then((snapshot) => {
+    void readAnswer(get('/walk', controller.signal), frozenWalk, 'open this walkthrough').then((snapshot) => {
       if (controller.signal.aborted) return
-      if (snapshot.model.modelId !== PLAY_MODEL_ID) throw new Error('Invalid walk')
       setLine({
         frozen: snapshot, url: '', protocols: [], closedCode: GUEST_CLOSED,
         meshFile: (digest, signal) => get('/shape?digest=' + encodeURIComponent(digest), signal),

@@ -1,7 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { unitSystemOf } from '@permitzip/bim-kernel'
+import { z } from 'zod'
+import { modelEnvelopeSchema, PLAY_MODEL_ID, unitSystemOf } from '@permitzip/bim-kernel'
 import { Progress } from '../../ui/progress'
 import { useModelLamps } from '../lighting/use-model-lamps'
 import type { MeetInput } from '../meet/use-meet'
@@ -9,6 +10,12 @@ import { GuestSession, type GuestLine, type GuestState } from './guest-session'
 import { clockTime, useEndsSoon } from './link-end'
 import { useWalk } from './use-walk'
 import { WalkShell } from './WalkShell'
+
+/** The same guest projection as a live visit, loaded once for a release. */
+export const frozenWalk = z.looseObject({
+  model: modelEnvelopeSchema.refine(model => model.modelId === PLAY_MODEL_ID),
+  startViewId: z.string().nullable(),
+})
 
 interface Props {
   readonly line: GuestLine
