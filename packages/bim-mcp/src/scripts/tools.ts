@@ -2180,7 +2180,7 @@ async function planBranchProposal(helpers: ScriptToolHelpers, extra: unknown, pr
 const renderReceipt = Symbol("render receipt");
 type RenderReceipt = { files: readonly ScriptExportedFile[]; note?: string };
 
-/** The caller has resolved the script and its target again. Share only matching presentation exports. */
+/** The caller has resolved the script and its target again. Share only matching presentation or sheet PDF receipts. */
 async function checkedRender(
   helpers: ScriptToolHelpers, extra: unknown, target: ModelArgs, run: RunOnModel, callerId: string,
   retry: { args: unknown; requests: readonly ScriptExportRequest[]; startedAt: number } | null,
@@ -4040,9 +4040,14 @@ export function registerBimScriptTools(server: McpServer, rawHelpers: ScriptTool
             // Bare model ids are common in render calls. Only share one that resolved to Main.
             // checkedRender keys the actual model, line and revision, and rechecks access on replay.
             const explicit = explicitLine || (checkedId && run.branch === undefined && !run.branchRef);
-            const rendersOnly = !analysisRequests.length && !renderRequests.length && exportRequests.every((r) => r.render && !r.zip);
+            // Re-resolve the model and sheet ids on every call, including inline scripts. A different
+            // checkout cannot match the receipt: checkedRender keys the actual branch and revision.
+            const sheetPrint = !pin && !args.request && !args.selection &&
+              exportRequests.every(r => r.target === "pdf" && !r.zip && !r.render && (r.scope.kind === "sheet" || r.scope.kind === "sheets"));
+            const resumable = !analysisRequests.length && !renderRequests.length &&
+              (sheetPrint || (explicit && exportRequests.every(r => r.render && !r.zip)));
             const result = await checkedRender(helpers, extra, { ...target, ...(effectiveBranch ? { branch: effectiveBranch } : {}) }, run, lib.callerId,
-              explicit && rendersOnly ? { args, requests: exportRequests, startedAt } : null, async () => {
+              resumable ? { args, requests: exportRequests, startedAt } : null, async () => {
                 const model = await confirmedExportModel(helpers, extra, target, run.head);
                 return writeScriptExports(helpers, extra, target, model, exportRequests, false, {
                   ...(pinnedSheet ? { pinnedSheet } : {}),
