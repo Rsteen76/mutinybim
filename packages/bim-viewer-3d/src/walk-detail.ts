@@ -38,6 +38,10 @@ export class WalkDetail {
     return this.now;
   }
 
+  get stalled(): boolean {
+    return this.pace.stalled;
+  }
+
   /** A walk starts: from the least again. */
   begin(): void {
     this.pace.reset();

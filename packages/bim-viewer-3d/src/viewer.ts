@@ -751,6 +751,7 @@ export class ModelViewer3D {
   private readonly walkDetail = new WalkDetail((detail) => this.stepBuilt(detail));
   /** The view's own pixel ratio while a walk draws directly into a smaller buffer. */
   private beforeWalkRatio?: number;
+  private readonly softwareGpu: boolean;
   private captures = 0;
   private readonly openSky = new OpenSky();
   private readonly shadowPace = new ShadowPace();
@@ -1034,6 +1035,22 @@ export class ModelViewer3D {
         throw firstErr;
       }
     }
+    // Antialiasing is fixed when WebGL creates its context. Multiple samples per pixel
+    // cost too much on a CPU. Keep the first renderer if the browser cannot make another.
+    let gpu = probeWebGLGpu(this.renderer);
+    if (gpu.isSoftwareGpu && this.renderer.getContext().getContextAttributes?.()?.antialias) {
+      const first = this.renderer;
+      try {
+        this.renderer = makeRenderer({ antialias: false, alpha: false, powerPreference: "high-performance" });
+      } catch {
+        this.renderer = first;
+      }
+      if (this.renderer !== first) {
+        first.dispose();
+        first.forceContextLoss();
+        gpu = probeWebGLGpu(this.renderer);
+      }
+    }
     const canvasEl = this.renderer.domElement;
     this.onContextLostHandler = (e: Event) => {
       e.preventDefault();
@@ -1055,8 +1072,8 @@ export class ModelViewer3D {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChangeHandler);
     }
-    const gpu = probeWebGLGpu(this.renderer);
     const softwareGpu = gpu.isSoftwareGpu;
+    this.softwareGpu = softwareGpu;
     this.coarseCorners = roundsCoarsely(gpu.renderer);
     this.deviceBudgets = updateDeviceGpuProfile(gpu);
     if (softwareGpu) {
@@ -1324,8 +1341,8 @@ export class ModelViewer3D {
   }
 
   /** Only the interactive frame sees people. Still captures and exports share this scene. */
-  private peopleInFrame(on: boolean): void {
-    this.walkUse?.show(on);
+  private peopleInFrame(on: boolean, skipRestingHands = false): void {
+    this.walkUse?.show(on, skipRestingHands);
     // The chase camera sees the walker's hands on their body.
     if (on && this.gameWalkOn && this.behind.shown() && this.walkUse) this.walkUse.hands.group.visible = false;
     if (this.gameWalkOn) this.avatars.group.visible = this.marks.group.visible = on;
@@ -1345,7 +1362,7 @@ export class ModelViewer3D {
   private walkBuffer(width: number, height: number, resolution: number): void {
     const renderer = this.renderer;
     const native = (this.beforeWalkRatio ??= renderer.getPixelRatio());
-    const ratio = bufferRatio(walkPixelRatio(native, width, height) * resolution, width, height, true);
+    const ratio = bufferRatio(walkPixelRatio(native, width, height, this.softwareGpu && this.renderQuality === "draft") * resolution, width, height, true);
     if (renderer.getPixelRatio() !== ratio) renderer.setPixelRatio(ratio);
   }
 
@@ -1505,7 +1522,7 @@ export class ModelViewer3D {
       this.planarReflectionController.render(this.renderer, this.scene, cam);
     }
     this.walkUse?.warm(this.renderer, Boolean(realisticFrame));
-    this.peopleInFrame(true);
+    this.peopleInFrame(true, adapt && ((this.softwareGpu && this.renderQuality === "draft") || this.walkDetail?.stalled));
     this.renderScene(cam, realisticFrame && this.activeBackend
       ? this.backendFrame(cam, width, hPx, frameDirty, detail)
       : null);
