@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-labelledby="title desc">
   <title id="title">Two different PDF intake warnings in Link CAD / Vector PDF: vector linework without usable text vs. no vector linework</title>
-  <desc id="desc">Comparison of three synthetic PDF cases for a drawing with one 10-foot line and one label VAV-1: normal vector PDF with text (1 segment, 1 label), vector PDF with stroked or unreadable text (linework kept, text missing warning — not a scan and not zero items), and rasterized PDF (no vector linework found).</desc>
+  <desc id="desc">Comparison of three synthetic PDF cases for a drawing with one 10-foot line and one label VAV-1: normal vector PDF with text (1 segment, 1 label), vector PDF with stroked or unreadable text (linework kept, check labels on the original), and rasterized PDF (no vector linework found).</desc>
 
   <style>
     .bg { fill: #ffffff; }
@@ -30,7 +30,7 @@
   <line x1="64" y1="146" x2="254" y2="146" stroke="#0f172a" stroke-width="2.4"/>
   <text class="mono" x="159" y="135" text-anchor="middle">VAV-1 (PDF text)</text>
   <text class="body" x="44" y="198">Summary before linking:</text>
-  <text class="mono" x="44" y="214">1 segment · 1 layer · 1 label</text>
+  <text class="mono" x="44" y="214">1 segment · 2 layers · 1 label</text>
   <text class="label" x="44" y="242" style="fill:#15803d;">Warning: None</text>
   <text class="body" x="44" y="262">Both the 10'-0" line and the</text>
   <text class="body" x="44" y="278">"VAV-1" text label import cleanly.</text>
@@ -42,8 +42,8 @@
   <line x1="345" y1="146" x2="535" y2="146" stroke="#0f172a" stroke-width="2.4"/>
   <text class="body" x="440" y="134" text-anchor="middle" style="fill:#b45309;font-style:italic;">"VAV-1" outlined / unreadable</text>
   <text class="body" x="325" y="198">Summary before linking:</text>
-  <text class="mono" x="325" y="214">1+ segments · 1 layer (no labels)</text>
-  <text class="label" x="325" y="242" style="fill:#b45309;">Warning 1 (not a scan!):</text>
+  <text class="mono" x="325" y="214">1+ segments · 2 layers</text>
+  <text class="label" x="325" y="242" style="fill:#b45309;">Warning 1 (check labels)</text>
   <text class="body" x="325" y="260">Linework extracted, but no usable</text>
   <text class="body" x="325" y="275">text was found. Missing labels do</text>
   <text class="body" x="325" y="290">NOT mean zero tagged items —</text>
@@ -55,7 +55,7 @@
   <rect x="606" y="106" width="230" height="72" fill="#f1f5f9" stroke="#ef4444" stroke-width="1.1" stroke-dasharray="5 3" rx="4"/>
   <text class="body" x="721" y="146" text-anchor="middle" style="fill:#b91c1c;">Raster bitmap / image only</text>
   <text class="body" x="606" y="198">Summary before linking:</text>
-  <text class="mono" x="606" y="214">0 segments · 0 layers</text>
+  <text class="mono" x="606" y="214">0 segments · 2 layers</text>
   <text class="label" x="606" y="242" style="fill:#b91c1c;">Warning 2 (possible scan):</text>
   <text class="body" x="606" y="260">No vector linework was found on</text>
   <text class="body" x="606" y="275">this PDF page (it may be a raster</text>
