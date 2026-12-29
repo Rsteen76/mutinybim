@@ -530,6 +530,7 @@ describe("sewer walk checks every branch (PR #224 + IPC 715.1 & DWV alignment)",
         ctx.report("missing", plumbing.outfallReport(ctx, "MISSING", opts));
         ctx.report("blank", plumbing.outfallReport(ctx, "", opts));
         ctx.report("spaces", plumbing.outfallReport(ctx, { ...opts, outfall: "   " }));
+        ctx.report("mark", plumbing.outfallReport(ctx, "OUTFALL", opts));
         ctx.report("padded", plumbing.outfallReport(ctx, "  outfall  ", opts));
         ctx.report("all", plumbing.outfallReport(ctx, opts));
       },
@@ -548,6 +549,14 @@ describe("sewer walk checks every branch (PR #224 + IPC 715.1 & DWV alignment)",
     expect(site("blank")).toMatchObject({ ok: false, outfalls: [] });
     expect(site("spaces")).toMatchObject({ ok: false, outfalls: [] });
     expect(site("padded")).toEqual(site("all"));
+    expect(site("mark")).toEqual(site("all"));
+    const duplicate = branches(ORDER, true);
+    const part = duplicate.elements[OUTFALL];
+    if (part?.kind !== "part") throw new Error("Missing outlet");
+    const other = asElementId("outfall-2");
+    const shared = await read({ ...duplicate, elements: { ...duplicate.elements, [other]: { ...part, id: other, links: {} } } });
+    expect(shared("mark")).toMatchObject({ ok: false, outfalls: [], issues: [expect.stringMatching(/multiple gravity outfalls/i)] });
+    expect(shared("padded")).toEqual(site("padded"));
     const empty = await read(new DrainageBuilding().head);
     expect(empty("all")).toMatchObject({ ok: false, outfalls: [], findingCount: 0, issues: [expect.stringMatching(/no gravity outfall/i)] });
   });

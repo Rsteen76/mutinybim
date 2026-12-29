@@ -300,7 +300,8 @@ export const outfallAuditCalc = defineCalc({
         for (const p of elementsOfKind(elements, "part")) {
           if (outfallOf(p, elements) && (p.id.toLowerCase() === lower || p.mark.trim().toLowerCase() === lower)) {
             candidateIds.push(p.id);
-            break;
+            // A project can reuse marks. Only an exact id identifies one outlet unambiguously.
+            if (candidateIds.length > 1) break;
           }
         }
       }
@@ -316,7 +317,8 @@ export const outfallAuditCalc = defineCalc({
     const subdrainCite = [drainageCite(ed, "subdrain")];
     const backwaterCite = [drainageCite(ed, "backwater")];
 
-    for (const id of candidateIds) {
+    const ambiguous = input.outfall_id !== undefined && candidateIds.length > 1;
+    for (const id of ambiguous ? [] : candidateIds) {
       const report = outfallAuditAt(model, asElementId(id));
       if (!report.outfall) continue;
       outfalls.push(report);
@@ -338,7 +340,9 @@ export const outfallAuditCalc = defineCalc({
     if (outfalls.length === 0) {
       issues.push({
         severity: "error",
-        message: input.outfall_id
+        message: ambiguous
+          ? `Multiple gravity outfalls match "${input.outfall_id}". Use the exact element id.`
+          : input.outfall_id
           ? `No gravity outfall matches "${input.outfall_id}". Check the element id or mark and the loaded model area.`
           : "No gravity outfall was found. Check the loaded model area and the sewer connection.",
         cite: [GIVEN],
