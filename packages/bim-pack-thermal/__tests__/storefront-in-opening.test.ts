@@ -217,4 +217,39 @@ describe("solar heat through an exterior door", () => {
     expect(fenestrationOf(entry)[0]![1]).toMatchObject({ surface_type: "Door", construction_name: "Const_Door_Default" });
     expect(loadsOf(entry).components.glazingSolarW).toBe(0);
   });
+
+  it("uses the instance rating before differently named thermal defaults on the door type", () => {
+    const typeId = asElementId("rated");
+    const entry = model(undefined,
+      { ...core, id: typeId, kind: "element_type", name: "Rated", forKinds: ["opening"], values: { "thermal.shgc": 0.38, "thermal.u_value": 2.1 } },
+      { ...opening("entry", "south", "door", 3000, 1000, 2000, 0, GLASS), typeId });
+    const control = door(GLASS);
+    expect(fenestrationOf(entry)).toEqual(fenestrationOf(control));
+    expect(loadsOf(entry).components.glazingSolarW).toBe(loadsOf(control).components.glazingSolarW);
+    expect(extractThermalEnvelopeAndAssumptions(entry).assemblies.find(a => a.category === "Exterior Door"))
+      .toMatchObject({ uValueSi: 1.5, shgc: 0.25 });
+  });
+
+  it("does not apply a deleted door type's solar gain", () => {
+    const typeId = asElementId("deleted");
+    const deleted = { ...core, id: typeId, kind: "element_type", name: "Deleted", forKinds: ["opening"], values: GLASS, deleted: true } as const;
+    const entry = model(undefined, deleted,
+      { ...opening("entry", "south", "door", 3000, 1000, 2000, 0), typeId });
+    expect(fenestrationOf(entry)).toEqual(fenestrationOf(door({})));
+    expect(loadsOf(entry).components.glazingSolarW).toBe(0);
+  });
+
+  it("counts a glass door once in vertical fenestration and an opaque door separately", () => {
+    const entry = model(undefined,
+      opening("glass", "south", "door", 1500, 1000, 2000, 0, GLASS),
+      opening("opaque", "south", "door", 4500, 1000, 2000, 0));
+    const { totals, byOrientation } = extractThermalEnvelopeAndAssumptions(entry);
+    expect(totals).toMatchObject({
+      grossExteriorWallM2: 60, netOpaqueWallM2: 56, glazingM2: 2, exteriorDoorM2: 2,
+      overallWwrPct: 3.3, avgGlazingShgc: 0.25,
+    });
+    expect(byOrientation.find(row => row.orientation === "South")).toMatchObject({
+      grossAreaM2: 18, netOpaqueAreaM2: 14, glazingAreaM2: 2, doorAreaM2: 2, wwrPct: 11.1,
+    });
+  });
 });

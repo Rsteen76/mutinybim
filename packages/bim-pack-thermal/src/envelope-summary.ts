@@ -227,6 +227,7 @@ export interface OrientationExposureRow {
   readonly grossAreaFt2: number;
   readonly glazingAreaM2: number;
   readonly glazingAreaFt2: number;
+  /** Opaque doors only. A GlassDoor contributes to the glazing area and WWR. */
   readonly doorAreaM2: number;
   readonly doorAreaFt2: number;
   readonly netOpaqueAreaM2: number;
@@ -261,6 +262,7 @@ export interface EnvelopeTotalsSummary {
   readonly grossExteriorWallM2: number;
   readonly glazingFt2: number;
   readonly glazingM2: number;
+  /** Opaque exterior doors. The glazing totals include rated glass doors. */
   readonly exteriorDoorFt2: number;
   readonly exteriorDoorM2: number;
   readonly netOpaqueWallFt2: number;
@@ -1240,7 +1242,9 @@ export function extractThermalEnvelopeAndAssumptions(
             ...(sub.part ? { counted: false } : {}),
           });
 
-          if (sub.openingType === "door") {
+          // Keep the assembly row as a door, but count its area in the same
+          // bucket as EnergyPlus. Each opening must come off the wall once.
+          if (sub.openingType === "door" && !subMetrics.isGlazedDoor) {
             subDoorM2 += sub.grossAreaM2;
             exteriorDoorM2 += sub.grossAreaM2;
           } else {
