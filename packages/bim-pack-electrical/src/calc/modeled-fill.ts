@@ -180,7 +180,7 @@ export function conduitFillReader(model: Pick<ModelState, "elements">) {
     const { conduitType, tradeSizeMm } = segment.size;
     if (conduitProduct(conduitType)?.isCable) return unknown("Cable assemblies require their own dimensions and rules.");
     if (conduitType === "pvc") return unknown("The modeled PVC segment has no recorded schedule (40 or 80).");
-    if (conduitType !== "emt") return unknown(`No installed Table 4 data for ${conduitType.toUpperCase()}.`);
+    if (conduitType !== "emt" && conduitType !== "fmc") return unknown(`No installed Table 4 data for ${conduitType.toUpperCase()}.`);
     const trade = conduitTradeSize(tradeSizeMm);
     if (!trade) return unknown("Unlisted trade size.");
     if (!links.length) return unknown("No circuits or feeders assigned to this segment.");
@@ -188,10 +188,13 @@ export function conduitFillReader(model: Pick<ModelState, "elements">) {
     if (!nec) return unknown("Confirm one supported NEC edition in the Code Study. Check local amendments separately.");
     // A rigid leg runs to the tangent face, not the modeled bend center.
     // Apply the same cutbacks before deciding it proves the length by itself.
-    const lengthMm = segment.flex || (!segment.links.start && !segment.links.end)
+    const lengthMm = conduitType !== "emt" || segment.flex || (!segment.links.start && !segment.links.end)
       ? segmentLength3(segment)
       : straightPiece(elements, segment).lengthMm;
     if (!Number.isFinite(lengthMm) || lengthMm <= 0) return unknown("Confirm the modeled segment length.");
+    if (lengthMm <= SHORT_MM && conduitType !== "emt") {
+      return unknown("For segments up to 24 inches, check possible nipple exceptions separately.");
+    }
     if (lengthMm <= SHORT_MM && !partOfLongRun(segment, links)) {
       return unknown("Cannot confirm more than 24 inches of continuous EMT. Check the bends, assignments and possible nipple exceptions.");
     }
