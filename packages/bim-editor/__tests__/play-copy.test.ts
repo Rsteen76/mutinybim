@@ -299,10 +299,10 @@ const SHARED: readonly RegExp[] = [
   /^mep_system\.(?:systemKind|domain|graphics\.colour)$/, /^run_\w+\.(?:domain|size\.\w+|family|fittingType|params\.\w+|widthAxis)\b/, /^riser_segment\.(?:service|profile)\b/,
   /^element_type\.forKinds/, /^part\.(?:mount|positionId)$/,
   /^organization\.entry\.(?:type|color|defaultVisibility|activeGroupId|activePhaseId|statuses\.\w+|packId|version)$/,
-  // Emitted light is a validated hex colour, like the base colour. Texture file references stay private.
-  /^service_catalog\.entry\.(?:type|id|color|emissive|pattern|ripples|layers.*)$/,
+  // Plant text in emission colours, too. Guest copies must reject malformed values.
+  /^service_catalog\.entry\.(?:type|id|color|pattern|ripples|layers.*)$/,
   // What is painted on a finish, words and all. Its picture files never go: the test on pictures says so.
-  /^(?:service_catalog\.entry|part_type\.definition\.materials\[\])\.textures\.(?:fit|faces|paint)\b/, /^part_type\.definition\.materials\[\]\.(?:id|color|emissive|pattern|ripples)$/,
+  /^(?:service_catalog\.entry|part_type\.definition\.materials\[\])\.textures\.(?:fit|faces|paint)\b/, /^part_type\.definition\.materials\[\]\.(?:id|color|pattern|ripples)$/,
   /^site\.visualContext\.(?:scatterGroups|surroundingMassing)\[\]\.(?:assetId|materialId|id)$/,
   /^view\.(?:viewType|props\..*)$/,
   // Words people see while walking. The next test says whose.
