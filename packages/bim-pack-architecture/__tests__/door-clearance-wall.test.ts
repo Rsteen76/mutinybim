@@ -43,7 +43,9 @@ it("respects a passage cut through the other wall", () => {
   expect(check({ across: true, cut: true })).toEqual([]);
 });
 
-it("ignores a wall at the jamb or on the next floor", () => {
+it("catches a wall projecting 9.5 mm past a jamb but ignores contact or the next floor", () => {
+  // The right jamb is at 2450 mm. The wall extends 60 mm from its centerline.
+  expect(check({ x: 2500.5 })).toMatchObject([{ rule: "architecture.door_clearance", elementIds: ["door", "other"] }]);
   expect(check({ x: 2510 })).toEqual([]);
   expect(check({ level: "L2" })).toEqual([]);
 });
