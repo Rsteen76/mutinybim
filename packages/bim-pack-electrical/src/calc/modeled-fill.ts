@@ -186,7 +186,11 @@ export function conduitFillReader(model: Pick<ModelState, "elements">) {
     if (!links.length) return unknown("No circuits or feeders assigned to this segment.");
     if (outsideNec) return unknown(noTablesForCode(outsideNec));
     if (!nec) return unknown("Confirm one supported NEC edition in the Code Study. Check local amendments separately.");
-    const lengthMm = segmentLength3(segment);
+    // A rigid leg runs to the tangent face, not the modeled bend center.
+    // Apply the same cutbacks before deciding it proves the length by itself.
+    const lengthMm = segment.flex || (!segment.links.start && !segment.links.end)
+      ? segmentLength3(segment)
+      : straightPiece(elements, segment).lengthMm;
     if (!Number.isFinite(lengthMm) || lengthMm <= 0) return unknown("Confirm the modeled segment length.");
     if (lengthMm <= SHORT_MM && !partOfLongRun(segment, links)) {
       return unknown("Cannot confirm more than 24 inches of continuous EMT. Check the bends, assignments and possible nipple exceptions.");

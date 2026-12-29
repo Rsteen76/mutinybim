@@ -264,6 +264,18 @@ describe("fill of a shared physical raceway", () => {
     expect(check(410)).toMatchObject({ status: "within_limit", adjustment: { currentCarrying: 2, factor: 1 } });
   });
 
+  it("checks the same installed straight length from either side of a bend crossing 24 inches", () => {
+    // The 620 mm leg alone exceeds 24 in only before the 4 in bend cutback.
+    const check = (otherMm: number) => {
+      const { model, c3 } = fixture([{ x: 0, y: 0 }, { x: 620, y: 0 }, { x: 620, y: otherMm }]);
+      const read = conduitFillReader({ elements: { ...model.elements, c3: { ...c3, realizedBy: [] } } });
+      return [read(id).status, read("raceway-s2").status];
+    };
+    // 620 + 192.8 - 2 × 101.6 = 609.6 mm, exactly 24 inches.
+    expect(check(192.8)).toEqual(["unverified", "unverified"]);
+    expect(check(193)).toEqual(["within_limit", "within_limit"]);
+  });
+
   it("withholds fill at exactly 24 inches, including after a change of origin", () => {
     const { model, segment } = fixture();
     const check = (origin: number, length: number) => {
