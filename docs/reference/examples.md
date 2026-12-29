@@ -31157,7 +31157,7 @@ export default defineScript({
   },
   run(ctx, { segmentId }) {
     const review = electrical.conduitReview(ctx, segmentId);
-    ctx.report("Assigned circuits and fill", { links: review.linkIds, fill: review.status, edition: review.edition });
+    ctx.report("Assigned circuits and fill", { segmentId, links: review.linkIds, fill: review.status, edition: review.edition });
     ctx.report("Current-carrying conductors", review.adjustment);
   },
 });

@@ -5073,7 +5073,7 @@ export default defineScript({
   },
   {
     name: "electrical.conduitReview",
-    summary: "Read electrical.conduit_fill for one assigned EMT segment. Chapter 9 fill counts all wires. Check adjustment separately for the NEC Table 310.15(C)(1) factor under simultaneous use. Multipole neutrals return conditional counts for review. Use complete reads of run_segment, service_link, service_catalog and determination. Needs one supported NEC record, ordinary EMT over 24 inches and one complete set per link. No automatic path inference, ambient correction or final ampacity.",
+    summary: "Read electrical.conduit_fill for one assigned EMT segment. Chapter 9 fill counts all wires. Check adjustment separately for the NEC Table 310.15(C)(1) factor under simultaneous use. Multipole neutrals return conditional counts for review. Use complete reads of run_segment, service_link, service_catalog and determination. Needs one supported NEC record, ordinary EMT over 24 inches and one complete set per link. For short legs, the same assignments must continue through connected EMT bends with over 24 inches of straight tubing after cutbacks. No nipple exceptions, inferred assignments, ambient correction or final ampacity.",
     signature: "conduitReview(ctx: ScriptContext, segmentId: string): ConduitReview",
     example: kitExampleSource("raceway-adjustment"),
     topics: ["conduit fill", "current carrying conductors", "CCC", "conduit derating", "shared raceway", "ampacity adjustment", "neutral duty", "310.15(C)(1)", "EMT", "electrical.conduit_fill"],
