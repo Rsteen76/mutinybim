@@ -259,7 +259,7 @@ export const sewagePumpCalc = defineCalc({
 
 const outfallAuditInput = z
   .object({
-    outfall_id: z.string().min(1).optional().describe("Specific gravity outfall / sewer manhole element id or mark; omit to audit every gravity outfall in the model."),
+    outfall_id: z.string().trim().min(1, "Give an outfall id or mark, or omit outfall_id to audit all outfalls.").optional().describe("Specific gravity outfall / sewer manhole element id or mark; omit to audit every gravity outfall in the model."),
   })
   .strict();
 
@@ -269,7 +269,7 @@ export interface OutfallAuditCalcDetail {
 
 export const outfallAuditCalc = defineCalc({
   id: "plumbing.outfall_audit",
-  version: "1.0.0",
+  version: "1.0.1",
   domain: "plumbing",
   title: "Gravity outfall multi-branch audit (slope, invert, flood-level rim & IPC 715.1 backwater)",
   summary: "Audits every fixture and open-ended gravity drainage branch reaching each sewer connection / gravity outfall: verifies slope toward outfall, invert clearance (IPC 712.1), per-branch flood-level rim vs. upstream manhole cover, and IPC 715.1 backwater valve protection (including rejecting above-rim branches routed through a shared valve). Excludes vent piping and non-fixture terminals (cleanouts, VTRs).",
@@ -291,7 +291,7 @@ export const outfallAuditCalc = defineCalc({
     const elements = model.elements;
     const candidateIds: string[] = [];
     if (input.outfall_id) {
-      const q = input.outfall_id.trim();
+      const q = input.outfall_id;
       const exact = elements[q];
       if (exact && outfallOf(exact, elements)) {
         candidateIds.push(exact.id);
@@ -335,6 +335,15 @@ export const outfallAuditCalc = defineCalc({
       }
     }
 
+    if (outfalls.length === 0) {
+      issues.push({
+        severity: "error",
+        message: input.outfall_id
+          ? `No gravity outfall matches "${input.outfall_id}". Check the element id or mark and the loaded model area.`
+          : "No gravity outfall was found. Check the loaded model area and the sewer connection.",
+        cite: [GIVEN],
+      });
+    }
     const totalBranches = outfalls.reduce((sum, o) => sum + o.branches.length, 0);
     const totalFindings = outfalls.reduce((sum, o) => sum + o.findings.length, 0);
     const values: CalcValue[] = [
