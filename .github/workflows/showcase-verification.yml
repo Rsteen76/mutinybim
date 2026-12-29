@@ -1,0 +1,31 @@
+name: Showcase verification
+on:
+  push:
+    branches: [codex/showcase-verification-4040]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund && npm ci --prefix services/bim-authority --no-audit --no-fund
+      - run: npm run docs
+      - name: Record generated reference changes
+        run: |
+          git diff --stat
+          git diff -U3 -- docs/reference llms.txt README.md | gzip -n | base64
+      - run: npx jest --runInBand apps/mutinybim-web/__tests__/showcases.test.ts
+        if: success() || failure()
+      - run: npm run example -- showcase-snapshot --showcase
+        if: success() || failure()
+      - run: npm run check:changed -- --base 70cf32affffaf798425d1285da46e84a2bd454be
+        if: success() || failure()
