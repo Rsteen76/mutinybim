@@ -5076,7 +5076,7 @@ export default defineScript({
     summary: "Read electrical.conduit_fill for one assigned EMT segment. Chapter 9 fill counts all wires. Check adjustment separately for the NEC Table 310.15(C)(1) factor under simultaneous use. Multipole neutrals return conditional counts for review. Use complete reads of run_segment, service_link, service_catalog and determination. Needs one supported NEC record, ordinary EMT over 24 inches and one complete set per link. No automatic path inference, ambient correction or final ampacity.",
     signature: "conduitReview(ctx: ScriptContext, segmentId: string): ConduitReview",
     example: kitExampleSource("raceway-adjustment"),
-    topics: ["conduit fill", "current carrying conductors", "CCC", "conduit derating", "shared raceway", "ampacity adjustment", "neutral duty", "310.15(C)(1)", "EMT", "electrical.conduit_fill"],
+    topics: ["conduit fill", "current carrying conductors", "CCC", "conduit derating", "shared raceway", "ampacity adjustment", "neutral duty", "phase only", "no neutral", "zero neutrals", "neutralCount", "phaseOnlyLinkIds", "310.15(C)(1)", "EMT", "electrical.conduit_fill"],
   },
   {
     name: "electrical.wirewayFill",
@@ -9249,6 +9249,7 @@ const authoredRecipes = defineRecipes([
     steps: [
       'Read ctx.read("electrical.catalog", { kind: "feeder_types" }) for the available marks. Read the original service_catalog entry before changing it.',
       'Use ctx.edit with save_catalog_entry and type "feeder_type" to add a mark or update its entry. Preserve conduitBelowGrade and basis on unrelated edits.',
+      'For a two- or three-pole phase-only set, specify conductors.neutralCount = 0 and omit neutralSize. Blank alone stays unverified. A link conductor override replaces the entire set. See phase-only-fill and electrical.conduitReview for phaseOnlyLinkIds.',
       'Use documents.formSchedule with kind "feeder" for a new schedule. On a placed schedule, Edit template can show {description} as remarks.',
     ],
     uses: ["ctx.read", "ctx.edit", "documents.formSchedule"],
