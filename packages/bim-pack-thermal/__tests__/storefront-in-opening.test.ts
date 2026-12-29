@@ -167,3 +167,54 @@ it("counts the sun and heat through an outside wall that is all glass, as for a 
   expect(got.heatingComponents.glazingW).toBeCloseTo(hour.heatingComponents.glazingW, 9);
   expect(got.coolingTotalW).toBeCloseTo(hour.coolingTotalW, 9);
 });
+
+describe("solar heat through an exterior door", () => {
+  const door = (values: Record<string, number>) => model(undefined, opening("entry", "south", "door", 3000, 1000, 2000, 0, values));
+
+  it("uses the scheduled door rating in the EnergyPlus glass construction", () => {
+    const entry = door(GLASS);
+    const row = extractThermalEnvelopeAndAssumptions(entry).assemblies.find(a => a.category === "Exterior Door");
+    expect(row).toMatchObject({ shgc: 0.25, uValueSi: 1.5 });
+    const { epJson } = compileModelToEpJson(entry);
+    const surfaces = epJson["FenestrationSurface:Detailed"] as Record<string, unknown>;
+    expect(Object.values(surfaces)).toEqual([expect.objectContaining({ surface_type: "GlassDoor", construction_name: row!.epConstructionName })]);
+    const layers = epJson.Construction as Record<string, { outside_layer: string }>;
+    const material = layers[row!.epConstructionName]!.outside_layer;
+    expect((epJson["WindowMaterial:SimpleGlazingSystem"] as Record<string, unknown>)[material])
+      .toMatchObject({ solar_heat_gain_coefficient: 0.25, u_factor: 1.5 });
+  });
+
+  it("reads a door type rating and honors a legacy override on its instance", () => {
+    const typeId = asElementId("rated");
+    const rated = (values: Record<string, number>) => model(undefined,
+      { ...core, id: typeId, kind: "element_type", name: "Rated", forKinds: ["opening"], values: GLASS },
+      { ...opening("entry", "south", "door", 3000, 1000, 2000, 0, values), typeId });
+    for (const [entry, expected] of [[rated({}), 0.25], [rated({ "thermal.shgc": 0.38 }), 0.38]] as const) {
+      const row = extractThermalEnvelopeAndAssumptions(entry).assemblies.find(a => a.category === "Exterior Door");
+      expect(row).toMatchObject({ uValueSi: 1.5, shgc: expected });
+      const control = door({ ...GLASS, "architecture.shgc": expected });
+      expect(fenestrationOf(entry)).toEqual(fenestrationOf(control));
+      expect(loadsOf(entry).components.glazingSolarW).toBe(loadsOf(control).components.glazingSolarW);
+    }
+  });
+
+  it("admits as much sun as a window of the same area, exposure and SHGC", () => {
+    const same = model(undefined, opening("pane", "south", "window", 3000, 1000, 2000, 0, GLASS));
+    const expected = loadsOf(same).components.glazingSolarW;
+    expect(expected).toBeGreaterThan(0);
+    expect(loadsOf(door(GLASS)).components.glazingSolarW).toBeCloseTo(expected, 9);
+  });
+
+  it("keeps the door U-factor fallback when only solar gain is specified", () => {
+    const { epJson, openingDefaults } = compileModelToEpJson(door({ "architecture.shgc": 0.35 }));
+    expect(openingDefaults.map(d => d.reason)).toEqual(["door-u"]);
+    expect(Object.values(epJson["WindowMaterial:SimpleGlazingSystem"] as Record<string, unknown>))
+      .toContainEqual(expect.objectContaining({ u_factor: 2.2, solar_heat_gain_coefficient: 0.35 }));
+  });
+
+  it.each([undefined, 0, 1, 1.2])("leaves a door with SHGC %s opaque", shgc => {
+    const entry = door(shgc === undefined ? {} : { "architecture.shgc": shgc });
+    expect(fenestrationOf(entry)[0]![1]).toMatchObject({ surface_type: "Door", construction_name: "Const_Door_Default" });
+    expect(loadsOf(entry).components.glazingSolarW).toBe(0);
+  });
+});

@@ -64,7 +64,7 @@ import {
   type IeccRoofClass,
   type IeccWallClass,
 } from "./code-limits";
-import { glazedWallFenestration, storefrontFenestration, unfilledOpeningWarnings, type GlazedWallFenestration } from "./epjson/glazed-wall";
+import { glazedWallFenestration, storefrontFenestration, usableShgc, unfilledOpeningWarnings, type GlazedWallFenestration } from "./epjson/glazed-wall";
 import { personSensibleW, type ResolvedRoomGainInputs } from "./gain-inputs";
 import type { RoomUseMatch } from "./internal-loads";
 import { roomGainHours, roomGainSchedulesByKind, type RoomGainHours } from "./gain-schedules";
@@ -748,6 +748,18 @@ function resolveSubSurfaceThermalMetrics(
       isGlazedDoor: false,
     };
   }
+  if (sub.openingType === "door") {
+    // Use the same resolved instance or type rating as both load paths, including legacy keys.
+    const uSi = sub.uValue.parsedNumericSi ?? DEFAULT_DOOR_U_SI;
+    const shgc = usableShgc(sub.shgc.parsedNumericSi);
+    return {
+      uSi,
+      rSi: 1 / uSi,
+      ...(shgc !== undefined ? { shgc } : {}),
+      source: sub.uValue.parsedNumericSi !== undefined ? "Authored" : "ASHRAE Default",
+      isGlazedDoor: shgc !== undefined,
+    };
+  }
   const el = model.elements[sub.elementId];
   const typeEl = el && "typeId" in el && typeof el.typeId === "string" ? model.elements[el.typeId] : undefined;
   const elVals = el && "values" in el ? (el.values as Readonly<Record<string, unknown>> | undefined) : undefined;
@@ -759,21 +771,9 @@ function resolveSubSurfaceThermalMetrics(
   const parsedShgc = parseThermalTextValue(rawShgc, "shgc").parsedNumericSi;
 
   const authoredU = parsedU !== undefined && parsedU > 0 ? parsedU : undefined;
-  const authoredShgc = parsedShgc !== undefined && parsedShgc > 0 && parsedShgc < 1 ? parsedShgc : undefined;
+  const authoredShgc = usableShgc(parsedShgc);
   const hasAuthoredU = authoredU !== undefined;
   const hasAuthoredShgc = authoredShgc !== undefined;
-
-  if (sub.openingType === "door") {
-    const uSi = authoredU ?? DEFAULT_DOOR_U_SI;
-    const isGlazedDoor = hasAuthoredShgc;
-    return {
-      uSi,
-      rSi: 1 / uSi,
-      ...(hasAuthoredShgc ? { shgc: authoredShgc } : {}),
-      source: hasAuthoredU ? "Authored" : "ASHRAE Default",
-      isGlazedDoor,
-    };
-  }
 
   const uSi = authoredU ?? DEFAULT_WINDOW_U_SI;
   const shgc = authoredShgc ?? DEFAULT_WINDOW_SHGC;
