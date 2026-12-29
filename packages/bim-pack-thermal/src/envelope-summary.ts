@@ -6,6 +6,7 @@ import {
   elementsOfKind,
   extractSpaceAnalyticalBoundaries,
   leafSpaces,
+  isLiveElement,
   isUnfilledOpening,
   materialIn,
   paperSizeText,
@@ -515,7 +516,8 @@ function resolveAssemblyLabel(model: ModelState, sourceElementId: ElementId | un
   const el = model.elements[sourceElementId];
   if (!el) return fallback;
   const typeId = "typeId" in el && typeof el.typeId === "string" ? el.typeId : undefined;
-  const typeEl = typeId ? model.elements[typeId] : undefined;
+  const candidate = typeId ? model.elements[typeId] : undefined;
+  const typeEl = isLiveElement(candidate) ? candidate : undefined;
   if (typeEl?.kind === "part_type") return typeEl.definition.typeName.trim() || fallback;
   if (typeEl && "name" in typeEl && typeof typeEl.name === "string" && typeEl.name.trim().length > 0) {
     return typeEl.name.trim();
@@ -752,20 +754,22 @@ function resolveSubSurfaceThermalMetrics(
   }
   if (sub.openingType === "door") {
     // Use the same resolved instance or type rating as both load paths, including legacy keys.
-    const uSi = sub.uValue.parsedNumericSi ?? DEFAULT_DOOR_U_SI;
+    const parsed = sub.uValue.parsedNumericSi;
+    const hasU = parsed !== undefined && parsed > 0;
+    const uSi = hasU ? parsed : DEFAULT_DOOR_U_SI;
     const shgc = usableShgc(sub.shgc.parsedNumericSi);
     return {
       uSi,
       rSi: 1 / uSi,
       ...(shgc !== undefined ? { shgc } : {}),
-      source: sub.uValue.parsedNumericSi !== undefined ? "Authored" : "ASHRAE Default",
+      source: hasU ? "Authored" : "ASHRAE Default",
       isGlazedDoor: shgc !== undefined,
     };
   }
   const el = model.elements[sub.elementId];
   const typeEl = el && "typeId" in el && typeof el.typeId === "string" ? model.elements[el.typeId] : undefined;
   const elVals = el && "values" in el ? (el.values as Readonly<Record<string, unknown>> | undefined) : undefined;
-  const typeVals = typeEl && "values" in typeEl ? (typeEl.values as Readonly<Record<string, unknown>> | undefined) : undefined;
+  const typeVals = isLiveElement(typeEl) && "values" in typeEl ? (typeEl.values as Readonly<Record<string, unknown>> | undefined) : undefined;
 
   const rawU = elVals?.["architecture.thermal_transmittance"] ?? typeVals?.["architecture.thermal_transmittance"] ?? sub.uValue?.parsedNumericSi;
   const rawShgc = elVals?.["architecture.shgc"] ?? typeVals?.["architecture.shgc"] ?? sub.shgc?.parsedNumericSi;

@@ -168,6 +168,19 @@ it("counts the sun and heat through an outside wall that is all glass, as for a 
   expect(got.coolingTotalW).toBeCloseTo(hour.coolingTotalW, 9);
 });
 
+it("keeps a deleted window type out of the schedule as well as the exported and analytical loads", () => {
+  const typeId = asElementId("removed-window");
+  const deleted = { ...core, id: typeId, kind: "element_type", name: "Deleted glazing", forKinds: ["opening"], values: GLASS, deleted: true } as const;
+  const pane = opening("pane", "south", "window", 3000, 1000, 2000, 0);
+  const entry = model(undefined, deleted, { ...pane, typeId });
+  const control = model(undefined, pane);
+  expect(fenestrationOf(entry)).toEqual(fenestrationOf(control));
+  expect(loadsOf(entry).components.glazingSolarW).toBe(loadsOf(control).components.glazingSolarW);
+  const row = extractThermalEnvelopeAndAssumptions(entry).assemblies.find(a => a.category === "Window / Glazing");
+  expect(row).toMatchObject({ thermalSource: "ASHRAE Default", uValueSi: 2.27, shgc: 0.38 });
+  expect(row?.assemblyName).not.toBe("Deleted glazing");
+});
+
 describe("solar heat through an exterior door", () => {
   const door = (values: Record<string, number>) => model(undefined, opening("entry", "south", "door", 3000, 1000, 2000, 0, values));
 
@@ -196,6 +209,30 @@ describe("solar heat through an exterior door", () => {
       expect(fenestrationOf(entry)).toEqual(fenestrationOf(control));
       expect(loadsOf(entry).components.glazingSolarW).toBe(loadsOf(control).components.glazingSolarW);
     }
+  });
+
+  it("keeps a zero instance SHGC opaque over a legacy type rating", () => {
+    const typeId = asElementId("rated-type");
+    const entry = model(undefined,
+      { ...core, id: typeId, kind: "element_type", name: "Legacy", forKinds: ["opening"], values: { "glazing.shgc": 0.38, "thermal.u_value": 1.5 } },
+      { ...opening("entry", "south", "door", 3000, 1000, 2000, 0, { "architecture.shgc": 0 }), typeId });
+    expect(fenestrationOf(entry)[0]![1].surface_type).toBe("Door");
+    expect(loadsOf(entry).components.glazingSolarW).toBe(0);
+    const row = extractThermalEnvelopeAndAssumptions(entry).assemblies.find(a => a.category === "Exterior Door");
+    expect(row?.shgc).toBeUndefined();
+    expect(row?.uValueSi).toBe(1.5);
+  });
+
+  it("reports the solver default when legacy door U rounds to zero", () => {
+    const entry = model(undefined, opening("entry", "south", "door", 3000, 1000, 2000, 0, {
+      "thermal.u_value": "0.00001 W/m2K", "thermal.shgc": "25%",
+    }));
+    const row = extractThermalEnvelopeAndAssumptions(entry).assemblies.find(a => a.category === "Exterior Door");
+    expect(row).toMatchObject({ uValueSi: 2.2, thermalSource: "ASHRAE Default", shgc: 0.25 });
+    expect(compileModelToEpJson(entry).openingDefaults.map(d => d.reason)).toEqual(["door-u"]);
+    const control = door({ "architecture.shgc": 0.25 });
+    expect(fenestrationOf(entry)).toEqual(fenestrationOf(control));
+    expect(loadsOf(entry).components.glazingConductionW).toBe(loadsOf(control).components.glazingConductionW);
   });
 
   it("admits as much sun as a window of the same area, exposure and SHGC", () => {
