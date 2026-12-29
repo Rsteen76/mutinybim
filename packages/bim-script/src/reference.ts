@@ -9514,6 +9514,11 @@ export type GameWhen =
   /** A counter came into the range. \`score\` is one. */
   | { readonly kind: "counter"; readonly counter: string; readonly atLeast?: number; readonly atMost?: number }
   | { readonly kind: "pick"; readonly part: GamePart; readonly role?: string }
+  | { readonly kind: "dribble"; readonly part: GamePart; readonly role?: string }
+  | { readonly kind: "catch"; readonly part: GamePart; readonly role?: string }
+  | { readonly kind: "turnover"; readonly part: GamePart; readonly role?: string }
+  | { readonly kind: "through"; readonly part: GamePart; readonly role?: string }
+  | { readonly kind: "miss"; readonly part: GamePart; readonly role?: string }
   | { readonly kind: "drop"; readonly part: GamePart; readonly role?: string; readonly place?: GameAt }
   | { readonly kind: "done"; readonly objective: string }
   /** \`role\` (left out: anyone playing) came \`within\` this of the role \`other\`. Default 1.2 m. \`sees\`: and \`other\` can see them. Again only once they have parted. */
@@ -9607,6 +9612,30 @@ export interface GameRoleSpec {
   readonly away?: boolean;
 }
 export interface GameItemSpec {
+  /** Aim with the camera and use the carried item to throw. All distances are lengths. */
+  readonly toss?: {
+    readonly target: GameAt;
+    readonly radius: Measure;
+    readonly release: Measure;
+    /** Additional launch angle above the line of sight, allowing a player to see the target. */
+    readonly loftDeg?: number;
+    readonly speedPerSecond: Measure;
+    readonly height: Measure;
+    /** Clear radius of the horizontal opening. */
+    readonly opening: Measure;
+    readonly edge?: Measure;
+    readonly bounce?: number;
+    readonly returnSeconds?: number;
+    /** Optional ball handling. Look down 18–55 degrees to bounce, level to pass, up to shoot.
+     * NPC receivers can pass back after replySeconds. Follow is a right palm path relative to the eyes on a shot. */
+    readonly handling?: {
+      readonly passSpeedPerSecond: Measure; readonly reach: Measure; readonly pushPerSecond: Measure;
+      readonly replySeconds?: number;
+      readonly follow?: readonly { readonly seconds: number; readonly ahead: Measure; readonly below: Measure; readonly side: Measure }[];
+    };
+    /** Vertical rebound surface behind the opening. Direction from target, east = 0, north = 90. */
+    readonly board?: { readonly directionDeg: number; readonly distance: Measure; readonly width: Measure; readonly bottom: Measure; readonly top: Measure };
+  };
   readonly part: GamePart;
   /** What people read. Default: the part's mark. */
   readonly name?: string;
@@ -13467,7 +13496,7 @@ export interface EnvelopeAuditReport {
   readonly unclosedSpaces: readonly { readonly spaceId: string; readonly spaceNumber: string; readonly spaceName: string; readonly reason: "no_outline" | "open_boundary" }[];
   readonly ambiguousHeightSpaces: readonly { readonly spaceId: string; readonly spaceNumber: string; readonly spaceName: string; readonly fallbackHeightMm: number }[];
   readonly legacyThermalValues: readonly { readonly elementId: string; readonly surfaceCategory: string; readonly field: "uValue" | "rValue" | "shgc"; readonly originalText: string; readonly parsedNumericSi?: number }[];
-  readonly openingGeometryIssues: readonly { readonly elementId: string; readonly hostSurfaceId: string; readonly withinHostBounds: boolean; readonly overlapsSiblingIds: readonly string[] }[];
+  readonly openingGeometryIssues: readonly { readonly elementId: string; readonly hostSurfaceId: string; readonly withinHostBounds: boolean; readonly elevations: { readonly sillMm: number; readonly headMm: number; readonly bottomMm: number; readonly topMm: number; readonly separated: boolean }; readonly overlapsSiblingIds: readonly string[] }[];
   /** Openings to outdoors with nothing in all or part of them, and that part's area. It is not glass: the loads count it as the wall around it. */
   readonly unfilledOpenings: readonly { readonly elementId: string; readonly spaceId: string; readonly hostSurfaceId: string; readonly areaM2: number }[];
 }
@@ -13870,6 +13899,7 @@ export interface VentilationMultiZoneSpec {
   readonly zones?: readonly MultiZoneVentilationZoneSpec[];
 }
 export interface VentilationMultiZoneResult {
+  /** False when the calculation refused to run or \`issues\` has an error. Warnings leave it true. */
   readonly ok: boolean;
   readonly ev: number | null;
   readonly xs: number | null;

@@ -1,9 +1,10 @@
 /** @jest-environment node */
 // SPDX-License-Identifier: Apache-2.0
 // One linked file that can't be drawn, beside one that can: the editor's sheet, its Print PDF, and a script's picture and PDF.
+import type { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { basename } from "node:path";
 import { readFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_SETTINGS, asRevision, commandSchema, planCommit, type ModelState, type SheetReference, type ViewElement } from "@permitzip/bim-kernel";
 import { exportScriptRequests, printPdfsApart, renderViewsApart } from "@permitzip/bim-mcp";
@@ -13,7 +14,6 @@ import { backgroundForFrom, clearViewBackgroundCache, sheetBackgroundNotice, she
 import { servicesIfc } from "../../../packages/bim-sheets/__tests__/fixtures/services-link-ifc";
 import { slowIfc } from "../../../packages/bim-sheets/__tests__/fixtures/slow-link-ifc";
 import { PlanCutFailure, hostedPlans, scriptPlans } from "../src/ifc-plan-backgrounds";
-import * as planPackage from "../src/ifc-plan-package";
 
 type Files = Readonly<Record<string, Uint8Array>>;
 const allow = async () => true;
@@ -208,21 +208,34 @@ test("every view that lacks a file is named, though views alike share one cut", 
 }, 120_000);
 
 test("a worker the system stops for memory is the server's trouble, and no file is blamed", async () => {
-  // Only this cut's child stops itself. The real host sees a SIGKILL it did
-  // not send, which must stay distinct from the host's own timeout.
-  const worker = jest.spyOn(planPackage, "packagePlanWorker").mockImplementationOnce(async (folder) => {
-    const file = join(folder, "stopped-worker.mjs");
-    await writeFile(file, 'process.kill(process.pid, "SIGKILL");', { flag: "wx" });
-    return file;
-  });
+  const id = "Memory-test-service";
+  const { read, opened } = plansOf({ Architecture: studio, [id]: services() });
+  const cut = () => read("m-1", { kind: "plan", level: "Level 1", cutHeightMm: 1200, excludeReferenceIds: ["Architecture"] }, allow);
+  // Stop this cut's own worker as soon as it starts. Polling all children
+  // also matched other processes and could miss a fast cut entirely.
+  const children = channel("child_process");
+  let stopped = false;
+  const observe = (message: unknown) => {
+    const child = (message as { process: ChildProcess }).process;
+    child.once("spawn", () => {
+      const [, , worker, , spec] = child.spawnargs;
+      if (!worker || basename(worker) !== "ifc-plan-worker.mjs" || !spec || JSON.parse(spec).id !== id) return;
+      // An external signal leaves child.killed false, unlike a timeout.
+      if (child.pid !== undefined) stopped = process.kill(child.pid, "SIGKILL");
+    });
+  };
+  children.subscribe(observe);
   try {
-    const { read } = plansOf({ Architecture: studio, Services: services() });
-    const cut = read("m-1", { kind: "plan", level: "Level 1", cutHeightMm: 1200, excludeReferenceIds: ["Architecture"] }, allow);
-    await expect(cut).rejects.toThrow(/^The server is short of memory for this linked plan right now\./);
-    expect(worker).toHaveBeenCalledTimes(1);
+    await expect(cut()).rejects.toThrow(/^The server is short of memory for this linked plan right now\./);
+    expect(stopped).toBe(true);
   } finally {
-    worker.mockRestore();
+    children.unsubscribe(observe);
   }
+  // The file is valid. Retry the same cut after the external stop and require a fresh read.
+  const retried = await cut();
+  expect(retried.skipped).toEqual([]);
+  expect(retried.backgrounds.map((item) => item.label)).toEqual([id]);
+  expect(opened).toEqual([`${id}-file`, `${id}-file`]);
 }, 60_000);
 
 test("after two files that take too long, the rest are named as not reached and never opened", async () => {
