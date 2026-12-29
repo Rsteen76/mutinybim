@@ -80,6 +80,7 @@ import { organizationsPage, hostedApprovalUnavailablePage, hostedApprovalPage, a
 import { permissions } from "./organization-permissions";
 import type { Audience, OrganizationChange } from "./organizations";
 import { modelsPage, type LinkedModelsView } from "./my-models";
+import { openingSheet, openHref } from "./model-opening";
 import { organizationMail, oneLine, confirmMail, EMAIL_SHAPE, invitationMail, resetMail, smtpMailer, type Mailer } from "./mailer";
 import { INVITATION_DAYS, normalizeInviteEmail, type InvitationRole } from "./model-invitations";
 import { bindOAuthState, CONFIRM_LINK_HOURS, digest, hashPassword, issueEmailConfirmation, issuePasswordReset, pkcePair, randomToken, verifyPassword } from "./secrets";
@@ -3149,6 +3150,15 @@ function buildApp(config: WebConfig, options: AppOptions<WebModels>, db: Db, sto
 
     if (user && method === "GET" && editorPage?.[1]) {
       const { model, access } = await reachableModel(user, editorPage[1]);
+      // Resolve only the model card's link, leaving direct and approval links untouched.
+      if (url.search === "?opening=1") {
+        const entries = process.env.MUTINYBIM_WEB_OPENING_SHEET ?? "";
+        const target = openingSheet(model.id, entries);
+        if (target && target.branch !== "main" && !await models.copyAdmission(model.id, `${model.id}~${target.branch}`, user.id, access !== "view")) {
+          return redirect(res, `/m/${model.id}?view=plan`);
+        }
+        return redirect(res, openHref(model.id, entries));
+      }
       const approvalId = url.searchParams.get("approval");
       // Reviews have their own check below so an outdated review can ask the reader to reopen it.
       const branch = approvalId && options.approvalProvider ? url.searchParams.get("branch") : modelLinkBranch(url);
