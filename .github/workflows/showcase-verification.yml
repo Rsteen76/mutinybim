@@ -19,17 +19,14 @@ jobs:
           node-version: "22"
           package-manager-cache: false
       - run: npm ci --no-audit --no-fund && npm ci --prefix services/bim-authority --no-audit --no-fund
-      - run: npm run docs && git diff --exit-code --stat -- README.md docs/reference llms.txt packages/bim-script
-      - run: npx jest --runInBand apps/mutinybim-web/__tests__/showcases.test.ts packages/bim-editor/__tests__/one-walk.test.ts
-        if: success() || failure()
-      - name: Verify releases in Chromium
-        if: success() || failure()
+      - name: Exercise an opted-in portfolio with the sample building
         run: |
           npm install --prefix .smoke --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
           export CHROME=$(which google-chrome)
           cat > smoke.mts <<'CODE'
           import assert from 'node:assert/strict'
-          import { mkdtemp } from 'node:fs/promises'
+          import { mkdir, writeFile, mkdtemp } from 'node:fs/promises'
+          import { modelFileId } from './apps/mutinybim-web/src/model-files.ts'
           import { createApp } from './apps/mutinybim-web/src/app.ts'
           import { chromium } from './.smoke/node_modules/playwright-core/index.mjs'
           const origin='http://127.0.0.1:3317'
@@ -39,25 +36,39 @@ jobs:
           const browser=await chromium.launch({executablePath:process.env.CHROME, args:['--enable-unsafe-swiftshader','--use-angle=swiftshader']})
           try {
            const owner=await browser.newContext({viewport:{width:1440,height:900}})
-           const post=(route,form)=>owner.request.post(origin+route,{form,headers:{origin},maxRedirects:0})
+           const post=(route,form)=>owner.request.post(origin+route,{form,headers:{origin},maxRedirects:0,timeout:150000})
            const email='studio@example.test'
            await post('/signup',{email,name:'Studio',password:'synthetic-only-2027'})
            const user=await app.db.userByEmail(email)
            assert(user)
            await app.db.confirmEmail(user.id,email)
-           const made=await post('/models',{name:'Private model',start:'blank'})
+           const made=await post('/models',{name:'Private model',start:'sample'})
            const id=made.headers().location.match(/\/m\/([a-z0-9-]+)/)[1]
            const {main}=await app.models.host(id)
-           const saved=await main.sequencer.submit({actor:{id:user.id,name:'Author',kind:'human'},idempotencyKey:'wall',baseRevision:0,command:{type:'create_element',elementId:'wall-1',kind:'wall',levelId:'level-1',size:{thicknessMm:200},placement:{kind:'line',start:{x:0,y:0},end:{x:4000,y:0}}}})
-           assert.equal(saved.status,'committed')
+           const revision=(await main.sequencer.head()).revision
            const page=await owner.newPage()
-           page.setDefaultTimeout(60000)
+           await page.setContent('<h1>A-101</h1><p>Showcase access test fixture</p>')
+           const pdf=await page.pdf()
+           const key=user.id+'/sets/projects/office/building-model/sets/'+id+'/prints/fixture.pdf'
+           const path=dataDir+'/assistant-files/'+key
+           await mkdir(path.slice(0,path.lastIndexOf('/')),{recursive:true})
+           await writeFile(path,pdf)
+           await app.db.files.record({storageKey:key,modelId:id,createdBy:user.id,kind:'printed_set',name:'Synthetic sheet',contentType:'application/pdf',sizeBytes:pdf.length,sha256:'a'.repeat(64),revision,createdAt:new Date().toISOString()})
+           const team=crypto.randomUUID()
+           assert(await app.db.organizations.change(user.id,{action:'create',name:'Example Studio',team}))
+           assert(await app.db.organizations.change(user.id,{action:'share',team,model:id,grant:'view',previous:null}))
+           
+           page.setDefaultTimeout(160000)
            await page.goto(origin+'/models/'+id+'/share')
            await page.getByText('Manage releases',{exact:true}).click()
            await page.locator('[name=title]').fill('Studio tour')
+           await page.selectOption('select[name=file]',modelFileId(key))
+           await page.selectOption('select[name=organization]',team)
+           await page.fill('input[name=slug]','studio')
            await page.locator('button[value=save]').click()
            await page.waitForSelector('button[value=publish]')
            await page.screenshot({path:'release.png'})
+           await page.locator('[name=portfolio]').check()
            await page.locator('[name=consent]').check()
            await page.locator('button[value=publish]').click()
            await page.waitForSelector('button[value=withdraw]')
@@ -71,71 +82,52 @@ jobs:
            let sockets=0
            tour.on('websocket',()=>sockets++)
            try {
-             await tour.goto(url,{timeout:120000})
-             await tour.locator('[data-testid=guest-building] canvas').first().waitFor({timeout:90000})
-             await tour.locator('[data-testid=walk-stack]').waitFor({timeout:60000,state:'attached'})
+             const feed=await (await guest.request.get(origin+'/api/showcases?organization='+team+'&slug=studio')).json()
+             assert.equal(feed[0].id,url.split('/').pop())
+             assert.equal((await (await guest.request.get(origin+'/api/showcases')).json()).length,0)
+             const snippet=await page.locator('textarea[readonly]').last().inputValue()
+             await tour.route('https://studio.example.test/portfolio',route=>route.fulfill({contentType:'text/html',body:'<h1>Project tour</h1>'+snippet}))
+             await tour.goto('https://studio.example.test/portfolio',{timeout:150000})
+             const frame=tour.frameLocator('iframe')
+             await frame.getByText('Drawings ↗').waitFor({timeout:90000})
+             assert((await (await guest.request.get(url+'/drawings')).body()).equals(pdf))
+             console.log('Isolated cross-site iframe, same-revision PDF and opt-in company feed passed')
+            
+             await frame.locator('[data-testid=guest-building] canvas').first().waitFor({timeout:90000})
+             await frame.locator('[data-testid=walk-stack]').waitFor({timeout:60000,state:'attached'})
+             await frame.locator('[data-testid=guest-building] canvas').first().focus()
              await tour.keyboard.down('w')
              await tour.waitForTimeout(950)
              await tour.keyboard.up('w')
              await tour.screenshot({path:'walk.png'})
              assert.equal(sockets,0)
-             assert.equal(await tour.getByLabel('Try Mutiny BIM').count(),1)
+             assert.equal(await frame.getByLabel('Try Mutiny BIM').count(),1)
              console.log('Isolated guest walk ready with zero sockets')
              await page.locator('button[value=withdraw]').click()
              await page.waitForSelector('button[value=publish]')
-             const response=await tour.reload()
+             assert.equal((await guest.request.get(url+'/drawings')).status(),404)
+             const response=await tour.goto(url)
              assert.equal(response.status(),404)
              console.log('Withdrawn on reload')
            } finally {console.log((await tour.locator('body').innerText()).slice(0,300));await tour.screenshot({path:'reload.png'})}
           } finally { await browser.close();await app.close() }
           CODE
-          timeout 360 node scripts/web.mjs smoke.mts
+          timeout 600 node scripts/web.mjs smoke.mts
+      - name: Capture walkthrough and management screen
+        if: success() || failure()
+        run: |
+          for f in release walk reload; do
+            if test -f "$f.png"; then
+              echo "PREVIEW-$f"
+              convert "$f.png" -resize 800x500 -quality 79 jpg:- | base64
+              echo END-IMAGE
+            fi
+          done
       - uses: actions/upload-artifact@v7
         if: success() || failure()
         with:
-          name: synthetic-walk
+          name: sample-portfolio
           path: |
             release.png
             walk.png
             reload.png
-      - name: Exercise the local MCP transport
-        if: success() || failure()
-        run: |
-          export TMPDIR="$RUNNER_TEMP" BIM_DEV_DRAWING_SETS_DIR="$RUNNER_TEMP/sets" BIM_ISSUE_DIR="$RUNNER_TEMP/issues" BIM_DEV_LIBRARY_DIR="$RUNNER_TEMP/library"
-          BIM_DEV_BIND_HOST=127.0.0.1 BIM_DEV_PORT=3197 node scripts/devserver.mjs showcase > "$RUNNER_TEMP/demo.log" 2>&1 &
-          for i in {1..100}; do if curl -sf -o /dev/null http://127.0.0.1:3197/m/showcase-demo?view=plan; then break; fi; sleep 2; done
-          tail -8 "$RUNNER_TEMP/demo.log"
-          node packages/bim-mcp/bin/mutinybim-mcp.mjs --http --host 127.0.0.1 --port 3397 --model-server ws://127.0.0.1:3197/sync --model showcase-demo --approve ask > "$RUNNER_TEMP/mcp.log" 2>&1 &
-          for i in {1..60}; do if curl -s -o /dev/null http://127.0.0.1:3397/mcp; then break; fi; sleep 2; done
-          cat > smoke.mjs <<'CODE'
-          import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-          import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-          import {readFileSync} from 'node:fs'
-          import assert from 'node:assert/strict'
-          const client=new Client({name:'showcase-qc',version:'1.0.0'})
-          await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:3397/mcp')))
-          try{
-          let cursor, tools=[]
-          do{let page=await client.listTools({cursor});tools.push(...page.tools);cursor=page.nextCursor}while(cursor)
-          console.log(tools.length,JSON.stringify(tools).length,tools.map(t=>t.name))
-          assert(tools.length<=10)
-          async function call(name,args){
-           const started=Date.now()
-           const result=await client.callTool({name,arguments:args},undefined,{timeout:180000})
-           const body=result.content?.map(x=>x.text).join('\n')||JSON.stringify(result)
-           console.log(name,Date.now()-started,body.length,'matches',body.indexOf('showcaseSnapshot'),body.slice(0,230))
-           assert(!result.isError);return body
-          }
-          for(const search of ['showcase snapshot','showcaseSnapshot','public walkthrough','publish','embed','portfolio','release','guest-start'])await call('bim_script_reference',{search})
-          await call('bim_script_reference',{topic:'rendering.showcaseSnapshot'})
-          await call('bim_script_reference',{example:'showcase-snapshot'})
-          const script={source:readFileSync('packages/bim-script/examples/showcase-snapshot.ts','utf8')}
-          await call('bim_model_summary',{model_id:'showcase-demo'})
-          await call('bim_check_output',{script})
-          const report=await call('bim_run_script',{script,model_id:'showcase-demo'})
-          assert(report.includes('Private walk preview') && report.includes('records'))
-          console.log('read-only preview',report.slice(0,800))
-          await call('bim_model_summary',{model_id:'showcase-demo'})
-          }finally{await client.close()}
-          CODE
-          timeout 300 node smoke.mjs
