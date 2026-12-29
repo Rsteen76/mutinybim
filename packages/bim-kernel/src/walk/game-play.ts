@@ -14,7 +14,7 @@ import {
   type WalkActivity, type WalkChase, type WalkGame, type WalkGameObjective, type WalkGamePenalty, type WalkMove, type WalkRole,
   type WalkStop,
 } from "./game";
-import { WalkFlight, releaseFor, returnPassPitch, type Release, type WalkThrow } from "./flight";
+import { WalkFlight, releaseFor, returnPassPitch, type FlightSample, type Release, type WalkThrow } from "./flight";
 import { WalkNearWatch } from "./near";
 import { walkCheckpointReached, walkDistanceMm } from "./place";
 import { walkActions, walkHappened, walkHolds, WalkRules } from "./rules";
@@ -95,7 +95,7 @@ export const walkIsFor = (it: object, gentle: boolean): boolean => !("gentle" in
 export type WalkGameEffect =
   | { readonly type: "pick"; readonly role: string; readonly partId: string }
   /** `at` is where the thing stands now. */
-  | { readonly type: "drop"; readonly role: string; readonly partId: string; readonly at: RunPoint; /** It leans from there on its foot. */ readonly leans?: WalkLeans }
+  | { readonly type: "drop"; readonly role: string; readonly partId: string; readonly at: RunPoint; readonly spin?: FlightSample["spin"]; /** It leans from there on its foot. */ readonly leans?: WalkLeans }
   | { readonly type: "done"; readonly role: string; readonly objectiveId: string; readonly points: number; readonly late: boolean }
   /** `role` is null when nobody set it off. */
   | { readonly type: "penalty"; readonly role: string | null; readonly penaltyId: string; readonly points: number }
@@ -908,7 +908,7 @@ export class WalkGamePlay {
       let caughtAt = now;
       const receivers = handling && release !== "Throw" ? [...this.roles.values()].filter(r =>
         (release === "Dribble" ? r.id === role : r.id !== role) && r.at && Math.abs(r.at.z - floor) <= 150 && this.canCarry(r, part)) : [];
-      const { center, through, settled } = shot.path.at(Math.min(elapsed, spec.returnSeconds ?? 8),
+      const { center, through, settled, spin } = shot.path.at(Math.min(elapsed, spec.returnSeconds ?? 8),
         handling && receivers.length ? (x, y, z, seconds) => {
           if (z - floor < (release === "Dribble" ? 850 : 650) || z - floor > 1850) return false;
           const receiver = receivers.find(r => r.at && Math.hypot(r.at.x - x, r.at.y - y) <= handling.reachMm);
@@ -933,7 +933,7 @@ export class WalkGamePlay {
       item.at = back ? item.from : { x: center.x, y: center.y, z: floor };
       item.raisedMm = end ? 0 : Math.max(0, center.z - floor - spec.radiusMm);
       this.version++;
-      this.effects.push({ type: "drop", role, partId: item.partId, at: { ...item.at, z: item.at.z + item.raisedMm } });
+      this.effects.push({ type: "drop", role, partId: item.partId, ...(back ? {} : { spin }), at: { ...item.at, z: item.at.z + item.raisedMm } });
       if (release === "Throw" && through && !shot.scored) {
         shot.scored = true;
         this.happen({ kind: "through", role, part }, now);
