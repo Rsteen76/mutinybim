@@ -281,10 +281,13 @@ test("an unbound edit points to model selection without diagnosing a server vers
     ].join("\n");
     const args = { project_id: HOSTED_PROJECT_ID, script: { source } };
     const reply = await call(client, "bim_run_script", args);
-    expect(reply).toMatchObject({ status: "stopped", code: "step_refused", nothing_changed: true });
+    expect(reply).toMatchObject({ status: "stopped", code: "step_refused", kernel_code: "invalid_value", nothing_changed: true,
+      script_id: expect.any(String), excerpt: expect.anything() });
     expect(reply.message).toContain("model_id");
     expect(reply.message).not.toContain("older version");
     const model_id = await makeModel(owner, "Preview target");
+    expect(reply.next).toBe('bim_model_summary({ model_id: "list" })');
+    expect((await call(client, "bim_model_summary", { model_id: "list" })).message).toContain(model_id);
     expect(await call(client, "bim_run_script", { ...args, model_id })).toMatchObject({ status: "previewed" });
   } finally {
     await client.close();
