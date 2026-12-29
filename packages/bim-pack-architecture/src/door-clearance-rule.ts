@@ -12,6 +12,8 @@
  *    the model records (`recordedLandingBasis`), else an assumption that every finding states.
  * 3. The doorway itself, through the wall's thickness, for a beam, pipe or duct (native doors only). A part or a
  *    component there is most often the door's own frame, sill or leaf, which nothing in the model may say.
+ * A different wall can divide a native doorway or block its approach. Use its cut solids, not a box spanning its
+ * openings. A wall beside a jamb is normal. A linked door has no local host identity to exclude.
  * 4. A strip at each jamb beside the landing (`width_allowance_in`). No code asks for it: IBC 1010.1.5 and IRC R311.3
  *    want a landing as wide as the door. Something only in the strip is a note.
  *
@@ -36,9 +38,10 @@
  * the element in the way, so an edit to that element re-checks it, and the check's scope radius re-checks elements
  * near a door that moved.
  */
-import { lengthText, unitSystemOf, elementsOfKind, componentBoxSpanMm, componentPlanOutline, elementMarkText, hostLineOf, keepsOwnHeight, hostVoidsOf, linkedPlanFrame, elementLevel, openingBottomOffsetMm, openingFillOffsetMm, readRecordedCode, type BimElement, type Component, type ModelState, type Opening, type Vec2, partIsSlab } from "@permitzip/bim-kernel";
+import { lengthText, unitSystemOf, elementsOfKind, componentBoxSpanMm, componentPlanOutline, elementMarkText, hostLineOf, levelOf, keepsOwnHeight, hostVoidsOf, linkedPlanFrame, elementLevel, openingBottomOffsetMm, openingFillOffsetMm, readRecordedCode, type BimElement, type Component, type ModelState, type Opening, type Vec2, partIsSlab } from "@permitzip/bim-kernel";
 import { clip, convexHull2, feet, isAccessoryOfOpening, UniformGrid, type BodyRecord, type LinkedRef, type RuleContext, type RuleDef } from "@permitzip/bim-lint";
 import { doorLeafSweeps, resolveDoorOperation, type DoorLeafSweep } from "./graphics";
+import { wallBodies } from "./wall-bodies";
 import { FRAME_FACE_MM } from "./opening-dimensions";
 import { valueOf } from "./values";
 
@@ -528,7 +531,7 @@ function doorRule(id: keyof typeof SEVERITY, title: string, version: number): Ru
     rank: 1296,
     severity: SEVERITY[id],
     scope: "element",
-    kinds: ["beam", "part", "run_segment", "run_fitting", "component"],
+    kinds: ["beam", "part", "run_segment", "run_fitting", "component", ...(id === DOOR_LANDING_SIDE_RULE ? [] : ["wall" as const])],
     params: PARAMS,
     limits: `Coordination only. Check adopted code, occupancy and exceptions separately. The 2021 VCC permits 36 in. in Groups R-3 and U and within individual Group R-2 units. These rectangles do not check ADA maneuvering clearances. A landing is as wide as the door and starts at the wall's face; what stands only within width_allowance_in beside it is a note (${DOOR_LANDING_SIDE_RULE}). A solid in a native door's doorway, inside the wall's thickness, counts too, except frame solids at the jambs and head and a part mounted on the wall at the door. At a native rolling door, a warning checks both approaches at the selected depth, within the opening width only. This is a coordination screen, independent of pedestrian landing requirements. The landing screen starts 25 mm above the floor and stops at the lower of the head and 80 in. Native swings extend to the head. A part declared opening_accessory and mounted at a native door is its hardware: solids over 4 in. proud of the wall, or in the clear width below 34 in., still count, but not a leaf's sweep or kick plate up to 1/2 in. thick. Linked doors use approximate footprint frames and inferred exterior status, without a swing. Parameters code_basis, landing_depth_in and width_allowance_in are the same on every rule here (checks.doorClearance sets them all; checks.clashes takes ruleParams by rule id).`,
     run(ctx, el) {
@@ -541,8 +544,8 @@ function doorRule(id: keyof typeof SEVERITY, title: string, version: number): Ru
   };
 }
 
-export const doorClearanceRule = doorRule(DOOR_CLEARANCE_RULE, "Beam, pipe, duct, part or floor-standing component in a door's leaf swing or landing (IRC R311.3 / IBC 1010.1.5), or rolling door approach", 8);
-export const exteriorDoorLandingRule = doorRule(EXTERIOR_DOOR_LANDING_RULE, "Beam, pipe, duct, part or floor-standing component in an exterior door's landing (IRC R311.3 / IBC 1010.1.5)", 7);
+export const doorClearanceRule = doorRule(DOOR_CLEARANCE_RULE, "Wall, beam, pipe, duct, part or floor-standing component in a door's leaf swing or landing (IRC R311.3 / IBC 1010.1.5), or rolling door approach", 9);
+export const exteriorDoorLandingRule = doorRule(EXTERIOR_DOOR_LANDING_RULE, "Wall, beam, pipe, duct, part or floor-standing component in an exterior door's landing (IRC R311.3 / IBC 1010.1.5)", 8);
 export const doorLandingSideRule = doorRule(DOOR_LANDING_SIDE_RULE, "Beam, pipe, duct, part or floor-standing component close beside a door's landing, clear of the door's width", 2);
 
 interface DoorHit {
@@ -589,6 +592,14 @@ function doorHits(ctx: RuleContext, el: BimElement): DoorHit[] {
   const index = doorIndex(ctx);
   const near = doorsNear(ctx, el, index, body.box.min, body.box.max, body.box.min.z, body.box.max.z)
     .filter((d) => body.box.min.z < d.topMm && body.box.max.z > d.baseMm + FLOOR_MM);
+  if (el.kind === "wall") {
+    const doors = near.filter((d) => d.doorway && d.doorway.door.hostId !== el.id);
+    if (!doors.length) return [];
+    // The clash body spans wall openings. Use the same joined, cut material as the barrier check.
+    const pieces = wallBodies(ctx.model.elements, el, levelOf(ctx.model.elements, el)?.elevationMm ?? 0);
+    return hitsOf(index, doors, null, (d, top) => outlinesBetween(pieces, d.baseMm + FLOOR_MM, top))
+      .filter((hit) => hit.besideMm === undefined);
+  }
   const hits: DoorHit[] = [];
   for (const d of near) {
     const { doorway } = d;
