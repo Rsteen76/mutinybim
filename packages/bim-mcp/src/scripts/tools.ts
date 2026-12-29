@@ -3895,7 +3895,13 @@ export function registerBimScriptTools(server: McpServer, rawHelpers: ScriptTool
             stopped.set(stoppedKey(runSeed, values, run.slice.revision), got.stopped);
             STOPPED.set(conv, stopped);
           }
-          return json(stoppedBody(got.stopped, repeated, sid, run.head, allowPriv, resolved.script.source));
+          const failure = stoppedBody(got.stopped, repeated, sid, run.head, allowPriv, resolved.script.source);
+          // An unbound preview uses EMPTY_SLICE. No peer negotiated its feature list.
+          if (!effectiveModelId && got.stopped.code === "step_refused" &&
+              got.stopped.kernel_code === "invalid_value" && failure.message.includes("the model server this model is open on is an older version")) {
+            return json({ ...failure, message: "Select a model to preview this edit. Pass its model_id to bim_run_script. Use bim_model_summary with model_id set to list to find your models." });
+          }
+          return json(failure);
         }
         if ("refused" in got) {
           const errLine = extractErrorLineNumber(got.refused);
