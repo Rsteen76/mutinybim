@@ -3868,9 +3868,10 @@ export function registerBimScriptTools(server: McpServer, rawHelpers: ScriptTool
           }
           parsedClashes = parsed.data;
         }
-        // An id and an explicit line allow the same grant to reconnect without carrying a selection or checkout across sessions.
-        const explicit = args.model_id && (effectiveBranch || parseBranchModelId(args.model_id)) && !pin && !args.request && !args.selection && sid &&
+        // A reconnect must identify the same checked script without session-local inputs.
+        const checkedId = args.model_id && !pin && !args.request && !args.selection && sid &&
           typeof args.script === "object" && args.script && "id" in args.script && args.script.id === sid && !("replace" in args.script);
+        const explicitLine = checkedId && args.model_id && (effectiveBranch || parseBranchModelId(args.model_id));
         const runSeed = pinnedOutputHash(resolved.script.seed, pin);
         const conv = helpers.scope(extra, args.project_id).conversationId;
         const stopped = STOPPED.get(conv) ?? new Map<string, Extract<ScriptRunResult, { ok: false }>>();
@@ -4036,6 +4037,9 @@ export function registerBimScriptTools(server: McpServer, rawHelpers: ScriptTool
           try {
             if (!args.model_id) throw new Error("Give model_id to export a saved model.");
             const target = { project_id: args.project_id, model_id: args.model_id };
+            // Bare model ids are common in render calls. Only share one that resolved to Main.
+            // checkedRender keys the actual model, line and revision, and rechecks access on replay.
+            const explicit = explicitLine || (checkedId && run.branch === undefined && !run.branchRef);
             const rendersOnly = !analysisRequests.length && !renderRequests.length && exportRequests.every((r) => r.render && !r.zip);
             const result = await checkedRender(helpers, extra, { ...target, ...(effectiveBranch ? { branch: effectiveBranch } : {}) }, run, lib.callerId,
               explicit && rendersOnly ? { args, requests: exportRequests, startedAt } : null, async () => {
@@ -4305,7 +4309,7 @@ export function registerBimScriptTools(server: McpServer, rawHelpers: ScriptTool
           if (got.check.ok && liveProblem === null && effectiveModelId && got.output.branchAction.action === "propose_merge") {
             const target = { project_id: args.project_id, model_id: effectiveModelId, ...(effectiveBranch ? { branch: effectiveBranch } : {}) };
             const result = await checkedBranchPreview(helpers, extra, target, run, lib.callerId,
-              explicit ? { args, hash: boundHash, startedAt } : null);
+              explicitLine ? { args, hash: boundHash, startedAt } : null);
             if ("answer" in result) return result.answer;
             const { planned, runId } = result;
             checkRunId = runId;
